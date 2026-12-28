@@ -201,8 +201,8 @@ A cap or time budget is needed so that worst case does not cause a visible stutt
 1. Upstream's code finds the spots, the legal placements and its greedy order.
 2. **Reach:** builders are grouped by how they move, and each group gets its own route and queue. Spots a group cannot
    get to are left out, with a message. If no group can get to any, the order is given anyway. Groups use the same
-   placement for a spot where they can. Tested in the sandbox only (`tests/sandbox/groups.py`), with bots, vehicles and
-   planes; hovercraft, amphibious units and ships are untested.
+   placement for a spot where they can. In the engine, bots, vehicles, planes, hovercraft,
+   amphibious constructors and ships all got orders for the spots they can get to.
 3. **Order:** paths between the spots, with slope and water, then exact search up to 9 spots and iterated
    local search from there on. The best few orders are then walked through with real paths from where the builder will
    be standing, and the cheapest is taken. Upstream's order is always among them.
@@ -224,13 +224,13 @@ and lines on that minimap are followed by looking at the mouse on every update.
 
 ## Online play
 
-The widget gives orders, so it declares `control = true`. Games with `allowunitcontrolwidgets` off refuse
-it, and it then leaves BAR's own area mex in place. Of 170 recent duels, 39 had it off. The setting is on by
+The widget gives orders, so it declares `control = true`. Games with `allowunitcontrolwidgets` off refuse it, and BAR's own
+Area Mex, which stays on at all times, does the work there. Of 170 recent duels, 39 had it off. The setting is on by
 default. The only way into those games is to get the change into BAR itself.
 
 ## Next steps
 
-1. **Try it in real games.** Nothing here was tested by a person playing.
+1. **More real games.** The user has played with it; there are no measurements from real games.
 2. **Several builders:** score "together" against "split", and take the better one. As an option at first.
 3. **Offer it upstream**, probably as two pull requests: order, then placement.
 4. **Later:** danger, covering mexes with a tower.

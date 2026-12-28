@@ -8,8 +8,9 @@ the order, placement and assignment of mexes that gets them built with less walk
 Where each mex sits on its spot matters to the user as much as the order: it is a main reason that queueing
 by hand used to be better.
 
-The widget is `cmd_area_mex_pathing.lua`. It is upstream's file plus two marked sections, so upstream changes
-can be carried over with a diff.
+The widget is in `cmd_area_mex_pathing/`, laid out as [BAR-widgets](https://github.com/beyond-all-reason/BAR-widgets)
+wants it: widget, README, `manifest.json`, `cover.png`. For a release, raise `version` in `GetInfo` and the manifest, and
+`last_updated` (by one second for small fixes). `tests/sandbox/cover.py` draws the cover.
 
 Read [RESEARCH.md](RESEARCH.md) first. It covers how the current command works, what upstream already
 fixed, what was measured, and which improvements are worth making.
@@ -34,21 +35,20 @@ fixed, what was measured, and which improvements are worth making.
 - **Engine Lua numbers are 32-bit floats.** Integers are exact only up to 2^24. This silently breaks
   things like random number generators and packed keys.
 - **User widgets are sandboxed.** They can write only under `LuaUI/Config/` and `LuaUI/Widgets/`.
-- **Replacing the built-in widget:** use a different name and set `replaces = "Area Mex"` in `GetInfo`,
-  so the original comes back if ours is removed. Keep providing `WG.areamex.setAreaMexType`, which the
-  build menus call, and `handler = true`, which adding the command button needs.
+- **Work next to BAR's Area Mex, do not replace it.** BAR-widgets' reviewers object to shadowing base game widgets, as
+  copies go stale. Ours has layer 0, handles the order in `CommandNotify` before BAR's (layer 1) sees it, and leaves the
+  button, hotkey and menus to it. `tests/sandbox/together.py` checks that.
 - **Reuse `WG.resource_spot_builder` and `WG.resource_spot_finder`** for spots, legal placements,
   upgrades and issuing orders. Do not reimplement them.
-- **Unit control can be off** (`allowunitcontrolwidgets`, seen in about a quarter of duels). Keep
-  `control = true` and the conditional `replaces`: without the condition, players would have no area mex at
-  all in those games. Do not look for ways around the setting.
+- **Unit control can be off** (`allowunitcontrolwidgets`, seen in about a quarter of duels). Keep `control = true`; BAR's
+  Area Mex then does the work. Do not look for ways around the setting.
 
 ## Testing
 
 - Pure ordering logic should be testable outside the game. Upstream's
   `spec/luaui/Widgets/cmd_area_mex_spec.lua` shows how to mock the widget environment.
 - `tests/race_widget.lua` checks the search, legality and overlaps, then races ours against BAR's. Run it with
-  `BAR_WIDGETS="cmd_area_mex_pathing.lua tests/race_widget.lua" BAR_TIMEOUT=170 research/run_probe.sh OUT "Map"`
+  `BAR_WIDGETS="cmd_area_mex_pathing/cmd_area_mex_pathing.lua tests/race_widget.lua" BAR_TIMEOUT=170 research/run_probe.sh OUT "Map"`
   and read it with `tests/summarise.py OUT`. Rerun it after any change to ordering or placement.
 - `tests/sandbox/` runs the whole widget in plain Lua 5.1 with real map layouts, without the engine and with hardly any
   memory. Use it first. `smoke.py` covers unusual situations, `whole.py` compares versions with BAR.
@@ -69,5 +69,5 @@ fixed, what was measured, and which improvements are worth making.
 
 ## License
 
-GPL v2 or later, matching the BAR widget this derives from. Keep the original authors credited in
-`GetInfo` when code is taken from it.
+GPL v2 or later, matching the BAR widget that parts are from. Its authors are credited at the top of the widget and in the
+READMEs. Keep that. The `author` field is the user's choice.

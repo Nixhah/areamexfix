@@ -1,27 +1,25 @@
 local widget = widget ---@type Widget
 
--- Some games do not allow players' own widgets to control units. This one is then not loaded, and must not
--- take BAR's own area mex with it.
-local unitControl = Spring.GetModOptions().allowunitcontrolwidgets
-local isAllowed = unitControl ~= false and unitControl ~= 0 and unitControl ~= "0"
-
 function widget:GetInfo()
 	return {
 		name = "Area Mex Pathing",
-		desc = "Area mex that orders extractors by real path distance, for the earliest income. Replaces Area Mex.",
+		desc = "Draw a line to build metal extractors along it, on a fast route. Improves the area mex command.",
 		author = "Nixhah",
-		date = "December 28, 2026",
+		date = "December 29, 2026",
+		version = "1.0.0",
 		license = "GNU GPL, v2 or later",
-		handler = true,
-		layer = 1,
+		layer = 0, -- after the resource spot API at -1, and before BAR's Area Mex at 1
 		enabled = true,
 		control = true, -- gives orders, so it follows the game's rule on that
-		replaces = isAllowed and "Area Mex" or nil,
 	}
 end
 
--- Based on BAR's luaui/Widgets/cmd_area_mex.lua at 901ff2549. The changes are the "Route planning" and
--- "Placement" sections and their calls in buildArea, and the "Drawing a line" section; the rest is kept as upstream has it, so that updates are easy to carry over.
+-- BAR's own Area Mex stays on: the button, hotkey and menus are its. This widget handles the order before that one
+-- sees it. If this one is off, fails or is not allowed, area mex works as usual.
+--
+-- orderSpots, planPlacements and the functions they use are from BAR's luaui/Widgets/cmd_area_mex.lua at 901ff2549,
+-- by Hobo Joe, Google Frog, NTG, Chojin, Doo, Floris, Tarte, Baldric and eun-ice. BAR's plan is one of those that
+-- are compared, so that this widget only does otherwise when it expects to be faster.
 
 local CMD_AREA_MEX = GameCMD.AREA_MEX
 
@@ -32,8 +30,9 @@ local spGetUnitPosition = Spring.GetUnitPosition
 local spSendCommands = Spring.SendCommands
 local taremove = table.remove
 
-local toggledMetal, retoggleLos
+local isMetalShown, wasLosShown = false, false
 local selectedMex
+local pickMexType ---@type function? BAR's own, see watchMexType
 local wasActive = false
 local selectedUnits = {} ---@type UnitID[]
 local mexConstructors = {} ---@type table<UnitID, ResourceSpotConstructor?>
@@ -42,8 +41,20 @@ local metalSpots
 
 local metalMap = false
 
+---The menus tell BAR's Area Mex which extractor was picked. This listens in, and passes it on.
 local function setAreaMexType(uDefID)
 	selectedMex = -uDefID
+	if pickMexType then
+		pickMexType(uDefID)
+	end
+end
+
+local function watchMexType()
+	local areaMex = WG.areamex -- set after this widget starts, and again when BAR's is switched off and on
+	if areaMex and areaMex.setAreaMexType and areaMex.setAreaMexType ~= setAreaMexType then
+		pickMexType = areaMex.setAreaMexType
+		areaMex.setAreaMexType = setAreaMexType
+	end
 end
 
 ---Gets the position of the last command in a unit's queue, or nil if the queue is empty
@@ -1600,7 +1611,8 @@ end
 -- Drawing a line
 --
 -- Dragging with the command active draws the way the builder should go, and takes every spot within range of it.
--- Scrolling meanwhile changes the range. Holding alt gives the usual circle.
+-- Scrolling meanwhile changes the range. Holding alt gives the usual circle, or the
+-- other way around if set so.
 --
 -- The command is put away while drawing, as the picture-in-picture minimap shows a circle for it otherwise. That
 -- minimap also takes the mouse for itself, so lines on it are followed by looking at the mouse on every update.
@@ -1610,7 +1622,10 @@ local DEFAULT_LINE_RANGE = 600
 local MIN_LINE_RANGE, MAX_LINE_RANGE, LINE_RANGE_STEP = 100, 3000, 50
 local LINE_POINT_SPACING = 32
 
+local OPTION_RANGE, OPTION_LINE = "area_mex_pathing_range", "area_mex_pathing_line"
+
 local lineRange = DEFAULT_LINE_RANGE
+local isLineDefault = true -- otherwise a line is drawn with alt, and a circle without
 local line ---@type { points: table[], length: number, nearest: table<table, table>, x: number, y: number, inPip: boolean?, inMiniMap: boolean? }?
 local pipPress ---@type { x: number, y: number }? where the mouse went down on the picture-in-picture minimap
 local wasLeftDown = false
@@ -1737,6 +1752,12 @@ end
 
 local function finishLine(x, y)
 	addLinePoint(x, y, 1)
+	if WG.options and WG.options.applyOptionValue and WG.options.getOptionValue then
+		local shown = WG.options.getOptionValue(OPTION_RANGE)
+		if shown and shown ~= lineRange then -- scrolling changed it
+			WG.options.applyOptionValue(OPTION_RANGE, lineRange)
+		end
+	end
 	local spots, progress = getLineSpots()
 	line = nil
 	local _, _, _, shift = Spring.GetModKeyState()
@@ -1754,7 +1775,7 @@ end
 
 local function isDrawable()
 	local isAltDown = Spring.GetModKeyState()
-	return not metalMap and not isAltDown and select(2, spGetActiveCommand()) == CMD_AREA_MEX
+	return not metalMap and isAltDown ~= isLineDefault and select(2, spGetActiveCommand()) == CMD_AREA_MEX
 end
 
 ---Follows lines on the picture-in-picture minimap, which does not let others have the mouse.
@@ -1912,38 +1933,106 @@ function widget:DrawScreen()
 	end
 end
 
+local areOptionsShown = false
+
+---Adds the settings to the options window, which can start after this widget.
+local function showOptions()
+	if areOptionsShown or not (WG.options and WG.options.addOptions) then
+		return
+	end
+	areOptionsShown = true
+	WG.options.addOptions({
+		{
+			id = OPTION_RANGE,
+			widgetname = "Area Mex Pathing",
+			name = "Distance from the line",
+			description = "Metal spots up to this far from the drawn line are taken. Scrolling while drawing changes it too.",
+			type = "slider",
+			min = MIN_LINE_RANGE,
+			max = MAX_LINE_RANGE,
+			step = LINE_RANGE_STEP,
+			value = lineRange,
+			onchange = function(_, value)
+				lineRange = value
+			end,
+		},
+		{
+			id = OPTION_LINE,
+			widgetname = "Area Mex Pathing",
+			name = "Draw a line by default",
+			description = "On: drag for a line, alt-drag for a circle.\nOff: drag for a circle, alt-drag for a line.",
+			type = "bool",
+			value = isLineDefault,
+			onchange = function(_, value)
+				isLineDefault = value
+			end,
+		},
+	})
+end
+
+local function hideOptions()
+	if areOptionsShown and WG.options and WG.options.removeOptions then
+		WG.options.removeOptions({ OPTION_RANGE, OPTION_LINE })
+	end
+	areOptionsShown = false
+end
+
 function widget:GetConfigData()
-	return { lineRange = lineRange }
+	return { lineRange = lineRange, isLineDefault = isLineDefault }
 end
 
 function widget:SetConfigData(data)
-	lineRange = tonumber(data and data.lineRange) or DEFAULT_LINE_RANGE
+	lineRange = math.max(MIN_LINE_RANGE, math.min(MAX_LINE_RANGE, tonumber(data.lineRange) or DEFAULT_LINE_RANGE))
+	isLineDefault = data.isLineDefault ~= false
+end
+
+---Keeps showing the metal while a line is drawn. BAR's Area Mex does so otherwise, but the command is away then.
+local function updateMetalView()
+	if line then
+		local mode = spGetMapDrawMode()
+		if mode ~= "metal" then
+			wasLosShown = mode == "los"
+			spSendCommands("ShowMetalMap")
+			isMetalShown = true
+		end
+	elseif isMetalShown then
+		isMetalShown = false
+		spSendCommands("ShowStandard")
+		if wasLosShown then
+			spSendCommands("togglelos")
+		end
+	end
 end
 
 function widget:Initialize()
-	if not WG.resource_spot_builder or not WG.resource_spot_finder then
-		Spring.Echo("Area Mex: the mex/geo resource spot API is missing, disabling")
+	local builder, finder = WG.resource_spot_builder, WG.resource_spot_finder
+	if not (builder and finder and builder.GetExtractorBuildOptions and builder.ApplyPreviewCmds) then
+		Spring.Echo("Area Mex Pathing: the mex/geo resource spot API is missing or has changed, disabling")
 		widgetHandler:RemoveWidget()
 		return
 	end
 
-	metalSpots = WG.resource_spot_finder.metalSpotsList
-	metalMap = WG.resource_spot_finder.isMetalMap
-	mexBuildings = WG.resource_spot_builder.GetMexBuildings()
-	mexConstructors = WG.resource_spot_builder.GetMexConstructors()
-
-	WG.areamex = {}
-	WG.areamex.setAreaMexType = setAreaMexType
-	WG.areamex.findOrder = findOrder -- for tests
+	metalSpots = finder.metalSpotsList
+	metalMap = finder.isMetalMap
+	mexBuildings = builder.GetMexBuildings()
+	mexConstructors = builder.GetMexConstructors()
+	selectedUnits = Spring.GetSelectedUnits() or {}
+	watchMexType()
+	showOptions()
 end
 
 function widget:Shutdown()
-	WG.areamex = nil
+	hideOptions()
+	if WG.areamex and WG.areamex.setAreaMexType == setAreaMexType then
+		WG.areamex.setAreaMexType = pickMexType
+	end
+	line = nil
+	updateMetalView()
 end
 
 function widget:CommandNotify(id, params, options)
-	if id ~= CMD_AREA_MEX then
-		return
+	if id ~= CMD_AREA_MEX or metalMap then
+		return false
 	end
 
 	local cmdX, _, cmdZ, cmdRadius = params[1], params[2], params[3], params[4]
@@ -1955,59 +2044,22 @@ function widget:CommandNotify(id, params, options)
 	return true
 end
 
--- Adjust map view mode as needed
-function widget:Update(dt)
+function widget:Update()
+	watchMexType()
+	showOptions()
 	updatePipLine()
-	local _, cmd, _ = spGetActiveCommand()
 	-- drop the picked mex type when the command is cancelled; only on leaving it, as the menus set the type
 	-- before they activate the command
-	local isActive = cmd == CMD_AREA_MEX or line ~= nil -- it is put away while drawing
+	local isActive = select(2, spGetActiveCommand()) == CMD_AREA_MEX or line ~= nil -- it is put away while drawing
 	if wasActive and not isActive then
 		selectedMex = nil
 	end
 	wasActive = isActive
-
-	if isActive then
-		if spGetMapDrawMode() ~= "metal" then
-			if Spring.GetMapDrawMode() == "los" then
-				retoggleLos = true
-			end
-			spSendCommands("ShowMetalMap")
-			toggledMetal = true
-		end
-	else
-		if toggledMetal then
-			spSendCommands("ShowStandard")
-			if retoggleLos then
-				Spring.SendCommands("togglelos")
-				retoggleLos = nil
-			end
-			toggledMetal = false
-		end
-	end
+	updateMetalView()
 end
 
 function widget:SelectionChanged(sel)
 	selectedUnits = sel
 end
 
-function widget:CommandsChanged()
-	if not metalMap then
-		if selectedUnits and #selectedUnits > 0 then
-			local customCommands = widgetHandler.customCommands
-			for i = 1, #selectedUnits do
-				if WG.resource_spot_builder and WG.resource_spot_builder.GetMexConstructors()[selectedUnits[i]] then
-					customCommands[#customCommands + 1] = {
-						id = CMD_AREA_MEX,
-						type = CMDTYPE.ICON_AREA,
-						tooltip = "Drag a line to make metal extractors along it. Scroll while dragging to change how far from it.\nHold alt to drag a circle.",
-						name = "Mex",
-						cursor = "areamex",
-						action = "areamex",
-					}
-					return
-				end
-			end
-		end
-	end
-end
+widget.findOrder = findOrder -- for tests

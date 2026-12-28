@@ -9,6 +9,7 @@ local MIN_SPOTS, MAX_SPOTS = 3, 9
 local RADII = { 600, 900, 1300, 1800 }
 local out, thread, spots
 local versions = {}
+local TEST_BUILDERS = { armck = true, armcv = true, armca = true, armack = true, armch = true, armbeaver = true, armcs = true }
 local finished = {}
 local seed = 7
 
@@ -111,7 +112,7 @@ local function testSearch()
 	for k = 1, 60 do
 		local n = 2 + k % 5
 		local legs, worth = case(n)
-		local order = WG.areamex.findOrder(n, legs, worth, 36, 20)
+		local order = versions.ours.findOrder(n, legs, worth, 36, 20)
 		if not isPermutation(order, n) or cost(order, legs, worth) > bruteForce(n, legs, worth) * 1.0001 then
 			bad = bad + 1
 		end
@@ -124,7 +125,7 @@ local function testSearch()
 			given[i] = i
 		end
 		local timer = Spring.GetTimer()
-		local order = WG.areamex.findOrder(n, legs, worth, 36, 20)
+		local order = versions.ours.findOrder(n, legs, worth, 36, 20)
 		local ms = Spring.DiffTimers(Spring.GetTimer(), timer, true)
 		log("SEARCH\tn=%d\tvalid=%s\tcost vs given %.2f\t%d ms", n, tostring(isPermutation(order, n)), cost(order, legs, worth) / cost(given, legs, worth), ms)
 	end
@@ -218,7 +219,7 @@ end
 local function cleanUp()
 	local function leftovers()
 		return myUnits(function(def)
-			return isMex(def) or def.name == "armck" or def.name == "armcv" or def.name == "armca" or def.name == "armack"
+			return isMex(def) or TEST_BUILDERS[def.name]
 		end)
 	end
 	-- By order, as repeated "remove" cheats were lost.
@@ -316,10 +317,26 @@ local function testSituations()
 		if illegal > 0 or overlapping > 0 then
 			log("ERROR\t%s: %d more illegal and %d overlapping placements", name, illegal, overlapping)
 		end
-		local first = ours[1]
-		table.sort(theirs)
-		table.sort(ours)
-		log("CASE\t%s\t%s\t%d spots\tfirst %s\tms %d vs %d", name, table.concat(theirs, " ") == table.concat(ours, " ") and "ok" or "DIFFERENT SPOTS", #ours, tostring(first), Spring.DiffTimers(middle, timer, true), Spring.DiffTimers(last, middle, true))
+		-- ours leaves out what cannot be reached, and gives several kinds of builders their own orders directly
+		local known, extra = {}, 0
+		for _, spot in ipairs(theirs) do
+			known[spot] = true
+		end
+		for _, spot in ipairs(ours) do
+			extra = extra + (known[spot] and 0 or 1)
+		end
+		local queues = {}
+		if #units > 1 then
+			waitUntil(function()
+				return hasOrders(units[1]) or hasOrders(units[2])
+			end)
+			for i, id in ipairs(units) do
+				queues[i] = UnitDefs[Spring.GetUnitDefID(id)].name .. " " .. #(Spring.GetUnitCommands(id, -1) or {})
+				Spring.GiveOrderToUnit(id, CMD.STOP, {}, {})
+			end
+			wait(30)
+		end
+		log("CASE\t%s\t%s\t%d of BAR's %d spots\t%s\tms %d vs %d", name, extra == 0 and "ok" or "OTHER SPOTS", #ours, #theirs, table.concat(queues, ", "), Spring.DiffTimers(middle, timer, true), Spring.DiffTimers(last, middle, true))
 	end
 	local center = spots[random(#spots)]
 	local area = { center.x, 0, center.z, 1500 }
@@ -339,6 +356,18 @@ local function testSituations()
 	check("bot and vehicle", { bot, vehicle }, area)
 	check("plane", { plane }, area)
 	check("bot, vehicle and plane", { bot, vehicle, plane }, area)
+	-- every other kind of constructor, on land and in the water, for the whole map
+	for _, name in ipairs({ "armcv", "armch", "armbeaver", "armcs" }) do
+		local dry, wet = home, nil
+		for _, spot in ipairs(spots) do
+			if Spring.GetGroundHeight(spot.x, spot.z) < -20 then
+				wet = wet or spot
+			end
+		end
+		if name ~= "armcs" or wet then
+			check(name, { spawn(name, name == "armcs" and wet or dry) }, everything)
+		end
+	end
 	-- half of the area already has basic extractors to upgrade
 	local advanced, given = spawn("armack", home), 0
 	for i, spot in ipairs(spots) do
@@ -356,7 +385,6 @@ end
 
 local function main()
 	wait(30)
-	testSearch()
 	Spring.SendCommands("cheat 1", "globallos", "setmaxspeed 60", "setminspeed 60")
 	wait(30)
 	spots = WG.resource_spot_finder.metalSpotsList
@@ -364,6 +392,7 @@ local function main()
 	-- as area mex was before it chose placements, until December 2026
 	versions.centered = load("LuaUI/Widgets/cmd_area_mex.lua", VFS.ZIP, true)
 	versions.ours = load("LuaUI/Widgets/cmd_area_mex_pathing.lua", VFS.RAW)
+	testSearch()
 	testSituations()
 	local races, sameOrder, planned, tries = 0, 0, 0, 0
 	local timer = Spring.GetTimer()
