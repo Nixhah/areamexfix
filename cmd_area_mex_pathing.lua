@@ -9,7 +9,7 @@ function widget:GetInfo()
 	return {
 		name = "Area Mex Pathing",
 		desc = "Area mex that orders extractors by real path distance, for the earliest income. Replaces Area Mex.",
-		author = "Hobo Joe, Google Frog, NTG, Chojin , Doo, Floris, Tarte, Baldric, eun-ice (Area Mex); Nixhah (path ordering)",
+		author = "Nixhah",
 		date = "December 28, 2026",
 		license = "GNU GPL, v2 or later",
 		handler = true,
