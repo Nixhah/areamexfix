@@ -61,6 +61,26 @@ because the memory guard stopped the run, not because of their results.
 - 11 paths were skipped as they were too close to where the test's idle enemy stands, and 2 could not be finished
   by anyone. Paths with other buildings queued in between were cut at that point.
 
+### Large areas, and how far a mex can move
+
+Found by the user playing: routes for 19 to 21 mexes doubled back. The races above only had 3 to 9. Above 9 the
+search was weaker, and legs it had no time to measure looked shorter than the measured ones. Both are fixed.
+Since then tested outside the engine only (`tests/sandbox/`), with real spot layouts:
+
+| Mexes in the area | BAR's order, worse than the best known | Before | Now |
+|---|---|---|---|
+| 10-14 | 3.4% | 0.6% | 0.0% |
+| 15-22 | 7.1% | 1.4% | 0.0% |
+| 23-40 | 7.9% | 2.0% | 0.5% |
+| 60-90 | 8.1% | 6.1% | 0.7% |
+
+How far a mex can move and still get all the metal depends on the map's `extractorRadius` and the size of its spots.
+Shallow Straits, Argent Strata and Crubick Plains leave 8 to 16 elmos, so mexes there stay about centered. Most maps
+leave 34 to 93. Leaving full yield costs 4% or more for good, to save about a second once.
+
+Placing each mex as early as possible on the way there gets about 90% of what the best placement for the whole
+route does, and does not depend on estimates. The widget tries both, and BAR's own plan, and takes the best.
+
 ### How well the widget predicts travel
 
 Measured per leg on tuning maps, by comparing predicted with real times:
@@ -176,13 +196,13 @@ A cap or time budget is needed so that worst case does not cause a visible stutt
 
 1. Upstream's code finds the spots, the legal placements and its greedy order.
 2. **Reach:** a path to each spot. Those no selected builder can reach go last, with a message.
-3. **Order:** paths between the spots, with slope and water, then exact search up to 9 spots and local search
-   from there on. The best few orders are then walked through with real paths from where the builder will
+3. **Order:** paths between the spots, with slope and water, then exact search up to 9 spots and iterated
+   local search from there on. The best few orders are then walked through with real paths from where the builder will
    be standing, and the cheapest is taken. Upstream's order is always among them.
 4. **Placement:** for that order, the cheapest combination of placements: least walking, nothing to clear away
    first, and near the center if it makes no difference. Mexes that would overlap go back to upstream's.
 5. Everything has a time budget. The median was 16 ms per command and the most 54 ms in the races.
-   A whole map with over 100 spots took up to 180 ms in an earlier version.
+   Areas of about 20 spots can take 150 ms or more, by their budgets; that was not measured in the engine yet.
 
 ## Online play
 

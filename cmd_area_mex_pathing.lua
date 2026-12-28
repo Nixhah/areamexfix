@@ -183,7 +183,11 @@ end
 local EXACT_MAX_SITES = 9 -- up to here every order is considered; the work doubles with each spot
 local MAX_PATH_QUERIES = 400
 local PATH_BUDGET_MS = 40 -- a typical area needs 1 to 7 ms
+local LARGE_PATH_BUDGET_MS = 80 -- for areas with more than EXACT_MAX_SITES spots
 local SEARCH_BUDGET_MS = 30 -- only reached with dozens of spots
+local LARGE_SEARCH_BUDGET_MS = 50 -- for areas with more than EXACT_MAX_SITES spots, before the above
+local MAX_SHAKES = 60 -- more than this rarely finds anything
+local MAX_RUN = 3
 local REACH_SLACK = 24 -- paths end on a coarse grid
 local STOP_DELAY = 0.3 -- seconds it keeps going once in build range; measured, as is the next
 local LEG_OVERHEAD = 1.2 -- seconds lost to starting and stopping
@@ -191,7 +195,7 @@ local WADE_DEPTH = 4 -- up to here water does not slow units down, from gamedata
 local TERRAIN_STEP = 48 -- how often slope and water are looked at along a path
 local GATE = 200 -- how far from the ends of a path around an obstacle its direction is taken, at most
 local MAX_CANDIDATES = 8 -- orders that are walked through with real paths before choosing one
-local MAX_CHECK_QUERIES = 90
+local MAX_CHECK_QUERIES = 200
 local DETOUR = 1.05 -- longer than the straight line by this much counts as going around something
 
 local function elapsedMs(timer)
@@ -498,10 +502,16 @@ local function measureLegs(sites, group, approach, budget, gates)
 	local detour = math.max(1, pathSum / straightSum)
 	for i, site in ipairs(sites) do
 		legs[0][i] = legs[0][i] or distance(group.pos, site.spot) * detour
+		gates.start[site] = gates.start[site] or { slow = detour }
 	end
 	for _, pair in ipairs(pairsByLength) do
 		local estimate = pair[3] * detour
 		legs[pair[1]][pair[2]], legs[pair[2]][pair[1]] = pair[4] or estimate, pair[5] or estimate
+		if not pair[4] then
+			-- without this, legs there was no time for would look shorter than those that were measured
+			local a, b = sites[pair[1]], sites[pair[2]]
+			gates[a][b], gates[b][a] = { slow = detour }, { slow = detour }
+		end
 	end
 	return legs
 end
@@ -581,6 +591,134 @@ local function greedyOrder(count, legs, worth)
 	return order
 end
 
+---Search for areas with too many sites for solveExact: improve the order until no single change helps, shake it
+---up, and repeat, keeping the best. Works on leg times alone, which makes it fast enough to try thousands of
+---orders. As a leg delays everything after it, a change only affects the cost between its two ends.
+local function searchOrder(order, legs, worth, speed, buildTime, timer)
+	local count = #order
+	local legTime = {}
+	for from = 0, count do
+		legTime[from] = {}
+		for to = 1, count do
+			legTime[from][to] = from ~= to and legs[from][to] / speed + buildTime or 0
+		end
+	end
+
+	local current = { [0] = 0 }
+	for i = 1, count do
+		current[i] = order[i]
+	end
+	local waiting, upTo = {}, { [0] = 0 } -- worth from here on, and cost up to here
+	local function update()
+		waiting[count + 1] = 0
+		for i = count, 1, -1 do
+			waiting[i] = waiting[i + 1] + worth[current[i]]
+		end
+		for i = 1, count do
+			upTo[i] = upTo[i - 1] + legTime[current[i - 1]][current[i]] * waiting[i]
+		end
+		return upTo[count]
+	end
+
+	local window = {}
+	---Puts the window in place of sites first to last if that is cheaper.
+	local function try(first, last)
+		local after = current[last + 1]
+		local limit = (after and upTo[last + 1] or upTo[last]) - upTo[first - 1]
+		limit = limit - limit * 0.00001
+		local cost, left, from = 0, waiting[first], current[first - 1]
+		for i = 1, last - first + 1 do
+			local to = window[i]
+			cost = cost + legTime[from][to] * left
+			if cost >= limit then
+				return false
+			end
+			left, from = left - worth[to], to
+		end
+		if after and cost + legTime[from][after] * left >= limit then
+			return false
+		end
+		for i = 1, last - first + 1 do
+			current[first + i - 1] = window[i]
+		end
+		update()
+		return true
+	end
+
+	local function improve()
+		local improved = true
+		while improved and elapsedMs(timer) < LARGE_SEARCH_BUDGET_MS do
+			improved = false
+			for first = 1, count do
+				for last = first + 1, count do
+					for i = first, last do
+						window[i - first + 1] = current[first + last - i]
+					end
+					improved = try(first, last) or improved
+					-- the first sites of the stretch go last, or the last ones first
+					for run = 1, math.min(MAX_RUN, last - first) do
+						local size = last - first + 1
+						for i = 1, size do
+							window[i] = current[first + (i - 1 + run) % size]
+						end
+						improved = try(first, last) or improved
+						for i = 1, size do
+							window[i] = current[first + (i - 1 - run) % size]
+						end
+						improved = try(first, last) or improved
+					end
+				end
+			end
+		end
+	end
+
+	local seed = 1
+	local function random(n) -- products stay below 2^24: engine Lua has 32-bit floats
+		seed = (seed * 171) % 30269
+		return seed % n + 1
+	end
+
+	update()
+	improve()
+	local best, bestCost = {}, upTo[count]
+	for i = 1, count do
+		best[i] = current[i]
+	end
+	for _ = 1, MAX_SHAKES do
+		if elapsedMs(timer) >= LARGE_SEARCH_BUDGET_MS then
+			break
+		end
+		-- swap two neighboring stretches of up to a third of the route
+		local size = math.max(2, math.floor(count / 3))
+		local first = random(count - 1)
+		local middle = math.min(count - 1, first + random(size) - 1)
+		local last = math.min(count, middle + random(size))
+		local shaken = {}
+		for i = middle + 1, last do
+			shaken[#shaken + 1] = current[i]
+		end
+		for i = first, middle do
+			shaken[#shaken + 1] = current[i]
+		end
+		for i = 1, #shaken do
+			current[first + i - 1] = shaken[i]
+		end
+		update()
+		improve()
+		if upTo[count] < bestCost * 0.99999 then
+			bestCost = upTo[count]
+			for i = 1, count do
+				best[i] = current[i]
+			end
+		else
+			for i = 1, count do
+				current[i] = best[i]
+			end
+		end
+	end
+	return best
+end
+
 ---Moves runs of one to three sites elsewhere and reverses stretches, for as long as that helps.
 local function improveOrder(order, evaluate, timer)
 	local count, best = #order, evaluate(order)
@@ -643,8 +781,12 @@ local function findOrder(count, legs, worth, speed, buildTime, evaluate)
 		given[i] = i
 	end
 	local best, bestCost = given, evaluate(given)
-	local start = count <= EXACT_MAX_SITES and solveExact(count, legs, worth, speed, buildTime)
-		or greedyOrder(count, legs, worth)
+	local start
+	if count <= EXACT_MAX_SITES then
+		start = solveExact(count, legs, worth, speed, buildTime)
+	else
+		start = searchOrder(greedyOrder(count, legs, worth), legs, worth, speed, buildTime, Spring.GetTimer())
+	end
 	local candidates = { start }
 	if not isExact then
 		local timer = Spring.GetTimer()
@@ -700,12 +842,13 @@ local function shortlist(order, evaluate, limit)
 	return list
 end
 
-local function newPathBudget()
+local function newPathBudget(siteCount)
 	local queries, timer = 0, Spring.GetTimer()
+	local milliseconds = siteCount > EXACT_MAX_SITES and LARGE_PATH_BUDGET_MS or PATH_BUDGET_MS
 	return {
 		take = function()
 			queries = queries + 1
-			return queries <= MAX_PATH_QUERIES and elapsedMs(timer) <= PATH_BUDGET_MS
+			return queries <= MAX_PATH_QUERIES and elapsedMs(timer) <= milliseconds
 		end,
 	}
 end
@@ -888,17 +1031,45 @@ local function followPath(from, points, pos, range)
 	return walked, last
 end
 
+---Placement that comes into range first on the way to the spot, counting time to clear it.
+local function findEarliest(site, stop, leg, main)
+	local points = { { site.spot.x, 0, site.spot.z } }
+	if leg then
+		local _, _, path = requestPath(main, stop, site.spot)
+		points = path or points
+	end
+	local best, bestCost
+	for _, pos in ipairs(site.candidates) do
+		local walked, last = followPath(stop, points, pos, main.stopRange)
+		if distance(last, pos) <= main.stopRange + 1 then
+			local cost = walked + getClearingTime(pos, main) * main.def.speed + distance(pos, site.spot) * OFF_CENTER
+			if not best or cost < bestCost then
+				best, bestCost = pos, cost
+			end
+		end
+	end
+	return best
+end
+
 ---Walks a route with the engine's paths from where the builder will really be standing, which can be around
 ---the corner already. The gates found are more precise too, so they come along for the final placements.
+---@param method "whole"|"early"|"upstream" How to place the extractors. Early: where the builder can start on each
+---soonest, whatever comes next. Whole: for the route as a whole, better if the estimated legs are right.
 ---@return number cost sum of worth * time finished
 ---@return table gates by leg
-local function walkRoute(route, gatesBySite, main, buildTime)
+---@return table[] placements
+local function walkRoute(route, gatesBySite, main, buildTime, method)
 	local gates = routeGates(route, gatesBySite)
 	local placements = choosePlacements(route, gates, main)
 	local range = main.stopRange
 	local canPath = main.def.moveDef and main.def.moveDef.id
 	local stop, time, cost, found = main.pos, 0, 0, {}
 	for i, site in ipairs(route) do
+		if method == "upstream" then
+			placements[i] = site.upstream
+		elseif method == "early" then
+			placements[i] = findEarliest(site, stop, canPath and gates[i], main) or placements[i]
+		end
 		local pos, walked = placements[i], nil
 		if canPath and distance(stop, pos) > range then
 			local length, pathEnd, points = requestPath(main, stop, pos)
@@ -920,14 +1091,14 @@ local function walkRoute(route, gatesBySite, main, buildTime)
 		time = time + getClearingTime(pos, main)
 		cost = cost + time * site.spot.worth
 	end
-	return cost, found
+	return cost, found, placements
 end
 
 ---Reorders upstream's route for the earliest income. Sites no builder can get to go last.
 local function planRoute(route, builders, mex)
 	local main = builders.main
 	local gates = { start = {} } -- by the site left and the site gone to
-	local budget = newPathBudget()
+	local budget = newPathBudget(#route)
 	local sites, unreachable, approach = checkReach(route, builders.groups, budget, gates)
 	if #sites == 0 then
 		return route, gates
@@ -961,16 +1132,28 @@ local function planRoute(route, builders, mex)
 		end
 		local order = findOrder(#sites, legs, worth, main.def.speed, buildTime + LEG_OVERHEAD, evaluate)
 		-- Both are estimates, so the best few are walked through before choosing one
-		local orders = shortlist(order, evaluate, math.min(MAX_CANDIDATES, math.floor(MAX_CHECK_QUERIES / #sites)))
+		local orders = shortlist(order, evaluate, math.min(MAX_CANDIDATES, math.floor(MAX_CHECK_QUERIES / (3 * #sites))))
 		local bestCost, bestGates ---@type number?, table?
 		for _, candidate in ipairs(orders) do
 			local candidateRoute = {}
 			for i, site in ipairs(candidate) do
 				candidateRoute[i] = sites[site]
 			end
-			local cost, found = walkRoute(candidateRoute, gates, main, buildTime)
-			if not bestCost or cost < bestCost * 0.999 then
-				planned, bestCost, bestGates = candidateRoute, cost, found
+			local methods, isGiven = { "whole", "early" }, true
+			for i, site in ipairs(candidate) do
+				isGiven = isGiven and site == i and sites[site].upstream ~= nil
+			end
+			if isGiven then
+				methods[3] = "upstream" -- so that we only do otherwise when it is better
+			end
+			for _, method in ipairs(methods) do
+				local cost, found, placements = walkRoute(candidateRoute, gates, main, buildTime, method)
+				if not bestCost or cost < bestCost * 0.9999 then
+					planned, bestCost, bestGates = candidateRoute, cost, found
+					for i, site in ipairs(candidateRoute) do
+						site.chosen = placements[i]
+					end
+				end
 			end
 		end
 		local from = "start"
@@ -1000,9 +1183,15 @@ local function refinePlacements(route, commands, main, gatesBySite, mex, facing)
 		return commands -- some spots had no room, keep what upstream made of it
 	end
 	local chosen, placementCost = choosePlacements(route, routeGates(route, gatesBySite), main)
-	local given = {}
+	local given, isWalked = {}, true
 	for i, site in ipairs(route) do
 		given[i] = site.placement
+		isWalked = isWalked and site.chosen ~= nil
+	end
+	if isWalked then -- these were compared with real paths already
+		for i, site in ipairs(route) do
+			chosen[i] = site.chosen
+		end
 	end
 
 	-- Neighboring spots can leave too little room for both: those keep, or go back to, upstream's placement,
@@ -1028,7 +1217,7 @@ local function refinePlacements(route, commands, main, gatesBySite, mex, facing)
 		end
 	end
 
-	if placementCost(chosen) >= placementCost(given) then
+	if not isWalked and placementCost(chosen) >= placementCost(given) then
 		return commands
 	end
 	for i, pos in ipairs(chosen) do
@@ -1239,6 +1428,12 @@ local function buildArea(cmdX, cmdZ, cmdRadius, mex, shift)
 	local builders = Spring.RequestPath and getBuilders(start, mex, facing, shift)
 	local gates
 	if builders then
+		planPlacements(route, start, mex, facing)
+		for _, site in ipairs(route) do
+			site.upstream = site.placement
+			site.remaining = {} -- planPlacements runs again below, maybe in another order
+			site.placement = math.getClosestPosition(site.spot.x, site.spot.z, site.positions)
+		end
 		route, gates = planRoute(route, builders, mex)
 	end
 	local sortedCmds = planPlacements(route, start, mex, facing)
