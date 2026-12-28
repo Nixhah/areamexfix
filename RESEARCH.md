@@ -74,6 +74,10 @@ Since then tested outside the engine only (`tests/sandbox/`), with real spot lay
 | 23-40 | 7.9% | 2.0% | 0.5% |
 | 60-90 | 8.1% | 6.1% | 0.7% |
 
+In the engine, 9 races on All That Glitters with 14 to 19 mexes: metal 1.9% earlier than BAR on average, better by 1%
+or more in 5 and never worse. The sandbox gains are larger than that, so do not quote them as results. Planning took
+70 to 100 ms for such areas, and about 0.4 s for all 152 spots of the map at once.
+
 How far a mex can move and still get all the metal depends on the map's `extractorRadius` and the size of its spots.
 Shallow Straits, Argent Strata and Crubick Plains leave 8 to 16 elmos, so mexes there stay about centered. Most maps
 leave 34 to 93. Leaving full yield costs 4% or more for good, to save about a second once.
@@ -202,7 +206,14 @@ A cap or time budget is needed so that worst case does not cause a visible stutt
 4. **Placement:** for that order, the cheapest combination of placements: least walking, nothing to clear away
    first, and near the center if it makes no difference. Mexes that would overlap go back to upstream's.
 5. Everything has a time budget. The median was 16 ms per command and the most 54 ms in the races.
-   Areas of about 20 spots can take 150 ms or more, by their budgets; that was not measured in the engine yet.
+   Large areas take longer, see above.
+
+## Drawing a line
+
+Asked for by the user: constructors expand in a direction, not in circles. Dragging draws the way to go, and every spot
+within range of it is taken. Each spot has a position along the line. Legs that go back more than 400 along it, or
+skip ahead that much at the start, get a large extra cost, so the usual search follows the line without a separate
+method. Tested in the sandbox only (`tests/sandbox/line.py`): the headless engine has no mouse and draws nothing.
 
 ## Online play
 

@@ -1,11 +1,27 @@
 # areamexfix
 
 A widget for [Beyond All Reason](https://www.beyondallreason.info/) that improves the area mex command. It
-replaces the built-in one, and is used the same way.
+replaces the built-in one, and is started the same way.
+
+## Use
+
+With constructors selected, start area mex as usual (Z twice), then:
+
+| Do | To |
+|---|---|
+| Drag a line | Make mexes along it, in the direction you draw, up to 600 to either side |
+| Scroll while dragging | Change that distance. It is remembered |
+| Click | Take every spot within that distance |
+| Alt-drag | Draw the usual circle. The minimap also gives a circle |
+| Hold shift | Add to the queue |
+| Press another mouse button while dragging | Cancel |
+
+## What it does better
 
 - **Order:** visits metal spots by real travel time, for the earliest income, instead of nearest first.
 - **Placement:** puts each extractor where the builder has to leave its route the least,
   and not on top of trees or rocks it would have to clear first.
+- **Direction:** along a line, the route starts where you started drawing and hardly ever doubles back.
 - **Reach:** spots your builders cannot get to are queued last, with a message.
 
 In engine tests, metal arrived 3.1% earlier on average than with BAR's current area mex (median 1.5%), and 1.8%

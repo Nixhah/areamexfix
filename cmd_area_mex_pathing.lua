@@ -21,7 +21,7 @@ function widget:GetInfo()
 end
 
 -- Based on BAR's luaui/Widgets/cmd_area_mex.lua at 901ff2549. The changes are the "Route planning" and
--- "Placement" sections and their calls in buildArea; the rest is kept as upstream has it, so that updates are easy to carry over.
+-- "Placement" sections and their calls in buildArea, and the "Drawing a line" section; the rest is kept as upstream has it, so that updates are easy to carry over.
 
 local CMD_AREA_MEX = GameCMD.AREA_MEX
 
@@ -188,6 +188,8 @@ local SEARCH_BUDGET_MS = 30 -- only reached with dozens of spots
 local LARGE_SEARCH_BUDGET_MS = 50 -- for areas with more than EXACT_MAX_SITES spots, before the above
 local MAX_SHAKES = 60 -- more than this rarely finds anything
 local MAX_RUN = 3
+local BACKTRACK_FREE = 400 -- how far back along a drawn line is still fine
+local BACKTRACK_COST = 20 -- what each elmo further back counts for: hardly ever worth it, but not forbidden
 local REACH_SLACK = 24 -- paths end on a coarse grid
 local STOP_DELAY = 0.3 -- seconds it keeps going once in build range; measured, as is the next
 local LEG_OVERHEAD = 1.2 -- seconds lost to starting and stopping
@@ -196,6 +198,7 @@ local TERRAIN_STEP = 48 -- how often slope and water are looked at along a path
 local GATE = 200 -- how far from the ends of a path around an obstacle its direction is taken, at most
 local MAX_CANDIDATES = 8 -- orders that are walked through with real paths before choosing one
 local MAX_CHECK_QUERIES = 200
+local WHOLE_MAX_SITES = 30 -- above this only one order is checked, with the quickest way to choose placements
 local DETOUR = 1.05 -- longer than the straight line by this much counts as going around something
 
 local function elapsedMs(timer)
@@ -440,6 +443,18 @@ local function checkReach(route, groups, budget, gates)
 	return reachable, unreachable, approach
 end
 
+---Extra distance a leg counts for if it goes back along a drawn line, so that the route follows the line. Going
+---back a little is free: spots to both sides are not in a strict order. The same goes for starting further along
+---than the first spot, as that one is left for later then.
+---@param from table? the site left, nil for the start
+local function getBacktrack(from, to)
+	if not to.progress then
+		return 0
+	end
+	local back = from and from.progress - to.progress or to.progress
+	return math.max(0, back - BACKTRACK_FREE) * BACKTRACK_COST
+end
+
 ---Travel distances between sites, as on level ground; index 0 is the start. The shortest legs are asked for first, as they are
 ---the ones a good route uses. What the budget leaves out is estimated from the detours seen so far.
 local function measureLegs(sites, group, approach, budget, gates)
@@ -501,16 +516,17 @@ local function measureLegs(sites, group, approach, budget, gates)
 	end
 	local detour = math.max(1, pathSum / straightSum)
 	for i, site in ipairs(sites) do
-		legs[0][i] = legs[0][i] or distance(group.pos, site.spot) * detour
+		legs[0][i] = (legs[0][i] or distance(group.pos, site.spot) * detour) + getBacktrack(nil, site)
 		gates.start[site] = gates.start[site] or { slow = detour }
 	end
 	for _, pair in ipairs(pairsByLength) do
 		local estimate = pair[3] * detour
-		legs[pair[1]][pair[2]], legs[pair[2]][pair[1]] = pair[4] or estimate, pair[5] or estimate
+		local first, second = sites[pair[1]], sites[pair[2]]
+		legs[pair[1]][pair[2]] = (pair[4] or estimate) + getBacktrack(first, second)
+		legs[pair[2]][pair[1]] = (pair[5] or estimate) + getBacktrack(second, first)
 		if not pair[4] then
 			-- without this, legs there was no time for would look shorter than those that were measured
-			local a, b = sites[pair[1]], sites[pair[2]]
-			gates[a][b], gates[b][a] = { slow = detour }, { slow = detour }
+			gates[first][second], gates[second][first] = { slow = detour }, { slow = detour }
 		end
 	end
 	return legs
@@ -1039,6 +1055,7 @@ local function findEarliest(site, stop, leg, main)
 		points = path or points
 	end
 	local best, bestCost
+	site.candidates = site.candidates or pickCandidates(site, main)
 	for _, pos in ipairs(site.candidates) do
 		local walked, last = followPath(stop, points, pos, main.stopRange)
 		if distance(last, pos) <= main.stopRange + 1 then
@@ -1060,7 +1077,10 @@ end
 ---@return table[] placements
 local function walkRoute(route, gatesBySite, main, buildTime, method)
 	local gates = routeGates(route, gatesBySite)
-	local placements = choosePlacements(route, gates, main)
+	local placements = {}
+	if method == "whole" then
+		placements = choosePlacements(route, gates, main)
+	end
 	local range = main.stopRange
 	local canPath = main.def.moveDef and main.def.moveDef.id
 	local stop, time, cost, found = main.pos, 0, 0, {}
@@ -1068,7 +1088,8 @@ local function walkRoute(route, gatesBySite, main, buildTime, method)
 		if method == "upstream" then
 			placements[i] = site.upstream
 		elseif method == "early" then
-			placements[i] = findEarliest(site, stop, canPath and gates[i], main) or placements[i]
+			placements[i] = findEarliest(site, stop, canPath and gates[i], main)
+				or math.getClosestPosition(site.spot.x, site.spot.z, site.positions)
 		end
 		local pos, walked = placements[i], nil
 		if canPath and distance(stop, pos) > range then
@@ -1089,6 +1110,7 @@ local function walkRoute(route, gatesBySite, main, buildTime, method)
 		end
 		time = time + (walked > 0 and LEG_OVERHEAD or 0) + walked / main.def.speed + buildTime
 		time = time + getClearingTime(pos, main)
+		time = time + getBacktrack(route[i - 1], site) / main.def.speed
 		cost = cost + time * site.spot.worth
 	end
 	return cost, found, placements
@@ -1125,6 +1147,7 @@ local function planRoute(route, builders, mex)
 				local site = sites[order[i]]
 				local walked
 				walked, stop = walkTo(stop, site.spot, main.stopRange, last[site])
+				walked = walked + getBacktrack(sites[order[i - 1]], site)
 				time = time + (walked > 0 and LEG_OVERHEAD or 0) + walked / main.def.speed + buildTime
 				cost, last = cost + time * site.spot.worth, gates[site]
 			end
@@ -1133,18 +1156,24 @@ local function planRoute(route, builders, mex)
 		local order = findOrder(#sites, legs, worth, main.def.speed, buildTime + LEG_OVERHEAD, evaluate)
 		-- Both are estimates, so the best few are walked through before choosing one
 		local orders = shortlist(order, evaluate, math.min(MAX_CANDIDATES, math.floor(MAX_CHECK_QUERIES / (3 * #sites))))
+		if #sites > WHOLE_MAX_SITES then
+			orders = { order } -- walking through several this long takes too much time
+		end
 		local bestCost, bestGates ---@type number?, table?
 		for _, candidate in ipairs(orders) do
 			local candidateRoute = {}
 			for i, site in ipairs(candidate) do
 				candidateRoute[i] = sites[site]
 			end
-			local methods, isGiven = { "whole", "early" }, true
+			local methods, isGiven = { "early" }, true
+			if #sites <= WHOLE_MAX_SITES then
+				methods[2] = "whole"
+			end
 			for i, site in ipairs(candidate) do
 				isGiven = isGiven and site == i and sites[site].upstream ~= nil
 			end
 			if isGiven then
-				methods[3] = "upstream" -- so that we only do otherwise when it is better
+				methods[#methods + 1] = "upstream" -- so that we only do otherwise when it is better
 			end
 			for _, method in ipairs(methods) do
 				local cost, found, placements = walkRoute(candidateRoute, gates, main, buildTime, method)
@@ -1182,16 +1211,14 @@ local function refinePlacements(route, commands, main, gatesBySite, mex, facing)
 	if count == 0 or #commands ~= count then
 		return commands -- some spots had no room, keep what upstream made of it
 	end
-	local chosen, placementCost = choosePlacements(route, routeGates(route, gatesBySite), main)
-	local given, isWalked = {}, true
+	local given, chosen, isWalked = {}, {}, true
 	for i, site in ipairs(route) do
-		given[i] = site.placement
+		given[i], chosen[i] = site.placement, site.chosen
 		isWalked = isWalked and site.chosen ~= nil
 	end
-	if isWalked then -- these were compared with real paths already
-		for i, site in ipairs(route) do
-			chosen[i] = site.chosen
-		end
+	local placementCost
+	if not isWalked then -- otherwise they were compared with real paths already
+		chosen, placementCost = choosePlacements(route, routeGates(route, gatesBySite), main)
 	end
 
 	-- Neighboring spots can leave too little room for both: those keep, or go back to, upstream's placement,
@@ -1217,7 +1244,7 @@ local function refinePlacements(route, commands, main, gatesBySite, mex, facing)
 		end
 	end
 
-	if not isWalked and placementCost(chosen) >= placementCost(given) then
+	if placementCost and placementCost(chosen) >= placementCost(given) then
 		return commands
 	end
 	for i, pos in ipairs(chosen) do
@@ -1416,15 +1443,24 @@ local function mapCommandsToBuildingInfos(cmds)
 	return buildings
 end
 
-local function buildArea(cmdX, cmdZ, cmdRadius, mex, shift)
+---@param spots table[]
+---@param progress table<table, number>? how far along a drawn line each spot is
+local function buildSpots(spots, mex, shift, progress)
 	local start = getAvgPositionOfValidBuilders(selectedUnits, mexConstructors, mex, shift)
 	if not start then
 		return
 	end
-	local spots = getAreaSpots(cmdX, cmdZ, cmdRadius)
-
 	local facing = Spring.GetBuildFacing() or 1
 	local route = orderSpots(spots, start, mex, facing, shift)
+	if progress then
+		local first = math.huge
+		for _, site in ipairs(route) do
+			first = math.min(first, progress[site.spot])
+		end
+		for _, site in ipairs(route) do
+			site.progress = progress[site.spot] - first
+		end
+	end
 	local builders = Spring.RequestPath and getBuilders(start, mex, facing, shift)
 	local gates
 	if builders then
@@ -1447,6 +1483,193 @@ local function buildArea(cmdX, cmdZ, cmdRadius, mex, shift)
 	else
 		WG.resource_spot_builder.ApplyPreviewCmds(sortedCmds, mexConstructors, shift)
 	end
+end
+
+---Gives the orders for these spots, with the extractor that was picked or else the best one.
+local function issue(spots, shift, progress)
+	-- the picked type can be left over from another selection that could build it
+	local mex = selectedMex
+	if not mex or not getAvgPositionOfValidBuilders(selectedUnits, mexConstructors, mex, false) then
+		mex = WG.resource_spot_builder.GetBestExtractorFromBuilders(selectedUnits, mexConstructors, mexBuildings)
+	end
+
+	buildSpots(spots, mex, shift, progress)
+
+	-- with shift the command stays active, and the picked type with it
+	if not shift then
+		selectedMex = nil
+		if WG.gridmenu then
+			WG.gridmenu.clearCategory()
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Drawing a line
+--
+-- Dragging with the command active draws the way the builder should go, and takes every spot within range of it.
+-- Scrolling meanwhile changes the range. Holding alt gives the usual circle, and so does the minimap.
+--------------------------------------------------------------------------------
+
+local DEFAULT_LINE_RANGE = 600
+local MIN_LINE_RANGE, MAX_LINE_RANGE, LINE_RANGE_STEP = 100, 3000, 50
+local LINE_POINT_SPACING = 32
+
+local lineRange = DEFAULT_LINE_RANGE
+local line ---@type { points: table[], length: number, nearest: table<table, table>, x: number, y: number }?
+
+---Takes a piece of the line into account: how close it comes to each spot, and how far along that is.
+local function measureLinePiece(from, to, lengthBefore)
+	local dx, dz = to[1] - from[1], to[3] - from[3]
+	local lengthSquared = dx * dx + dz * dz
+	for _, spot in ipairs(metalSpots) do
+		local part = 0
+		if lengthSquared > 0 then
+			part = ((spot.x - from[1]) * dx + (spot.z - from[3]) * dz) / lengthSquared
+			part = math.max(0, math.min(1, part))
+		end
+		local dist = distance(spot, { x = from[1] + dx * part, z = from[3] + dz * part })
+		local known = line.nearest[spot]
+		if not known or dist < known.dist then
+			line.nearest[spot] = { dist = dist, progress = lengthBefore + part * math.sqrt(lengthSquared) }
+		end
+	end
+end
+
+local function addLinePoint(x, y, spacing)
+	local _, pos = Spring.TraceScreenRay(x, y, true, false, false, true)
+	if not pos then
+		return
+	end
+	local last = line.points[#line.points]
+	if last then
+		local step = math.sqrt((pos[1] - last[1]) ^ 2 + (pos[3] - last[3]) ^ 2)
+		if step < spacing then
+			return
+		end
+		measureLinePiece(last, pos, line.length)
+		line.length = line.length + step
+	else
+		measureLinePiece(pos, pos, 0)
+	end
+	line.points[#line.points + 1] = { pos[1], pos[2], pos[3] }
+end
+
+---@return table[] spots within range of the line
+---@return table<table, number> progress
+local function getLineSpots()
+	local spots, progress = {}, {}
+	for _, spot in ipairs(metalSpots) do
+		local nearest = line.nearest[spot]
+		if nearest and nearest.dist <= lineRange then
+			spots[#spots + 1], progress[spot] = spot, nearest.progress
+		end
+	end
+	return spots, progress
+end
+
+-- As in cmd_extractor_snap.lua: over the menus the cursor is the plain arrow
+local function isOverInterface(x, y)
+	return Spring.IsAboveMiniMap(x, y) or Spring.GetMouseCursor() == "cursornormal"
+end
+
+function widget:MousePress(x, y, button)
+	if line then
+		line = button == 1 and line or nil -- another button cancels
+		return true
+	end
+	if button ~= 1 or metalMap or select(2, spGetActiveCommand()) ~= CMD_AREA_MEX or isOverInterface(x, y) then
+		return false
+	end
+	if Spring.GetModKeyState() then -- alt
+		return false
+	end
+	line = { points = {}, length = 0, nearest = {}, x = x, y = y }
+	addLinePoint(x, y, 0)
+	if #line.points == 0 then
+		line = nil
+		return false
+	end
+	return true
+end
+
+function widget:MouseMove(x, y)
+	if line then
+		line.x, line.y = x, y
+		addLinePoint(x, y, LINE_POINT_SPACING)
+	end
+end
+
+function widget:MouseRelease(x, y, button)
+	if not line or button ~= 1 then
+		return -1
+	end
+	addLinePoint(x, y, 1)
+	local spots, progress = getLineSpots()
+	line = nil
+	local _, _, _, shift = Spring.GetModKeyState()
+	if Spring.GetInvertQueueKey and Spring.GetInvertQueueKey() then
+		shift = not shift
+	end
+	if WG.skip_allied_upgrade then
+		spots = WG.skip_allied_upgrade.filterOutAlliedSpots(spots, mexBuildings)
+	end
+	issue(spots, shift, progress)
+	if not shift then
+		Spring.SetActiveCommand(0)
+	end
+	return -1
+end
+
+function widget:MouseWheel(up)
+	if not line then
+		return false
+	end
+	lineRange = lineRange + (up and LINE_RANGE_STEP or -LINE_RANGE_STEP)
+	lineRange = math.max(MIN_LINE_RANGE, math.min(MAX_LINE_RANGE, lineRange))
+	return true
+end
+
+function widget:DrawWorld()
+	if not line then
+		return
+	end
+	local points = line.points
+	gl.DepthTest(false)
+	gl.LineWidth(3)
+	gl.Color(1, 0.85, 0.2, 0.9)
+	gl.BeginEnd(GL.LINE_STRIP, function()
+		for _, point in ipairs(points) do
+			gl.Vertex(point[1], point[2] + 8, point[3])
+		end
+	end)
+	for _, spot in ipairs((getLineSpots())) do
+		gl.DrawGroundCircle(spot.x, spot.y or 0, spot.z, 60, 24)
+	end
+	-- how far it reaches, at both ends
+	gl.LineWidth(1.5)
+	gl.Color(1, 0.85, 0.2, 0.45)
+	local first, last = points[1], points[#points]
+	gl.DrawGroundCircle(first[1], first[2], first[3], lineRange, 64)
+	gl.DrawGroundCircle(last[1], last[2], last[3], lineRange, 64)
+	gl.LineWidth(1)
+	gl.Color(1, 1, 1, 1)
+	gl.DepthTest(true)
+end
+
+function widget:DrawScreen()
+	if line then
+		local text = string.format("%d metal spots within %d (scroll to change)", #getLineSpots(), lineRange)
+		gl.Text(text, line.x + 24, line.y - 8, 16, "o")
+	end
+end
+
+function widget:GetConfigData()
+	return { lineRange = lineRange }
+end
+
+function widget:SetConfigData(data)
+	lineRange = tonumber(data and data.lineRange) or DEFAULT_LINE_RANGE
 end
 
 function widget:Initialize()
@@ -1480,21 +1703,7 @@ function widget:CommandNotify(id, params, options)
 		return true
 	end
 
-	-- the picked type can be left over from another selection that could build it
-	local mex = selectedMex
-	if not mex or not getAvgPositionOfValidBuilders(selectedUnits, mexConstructors, mex, false) then
-		mex = WG.resource_spot_builder.GetBestExtractorFromBuilders(selectedUnits, mexConstructors, mexBuildings)
-	end
-
-	buildArea(cmdX, cmdZ, cmdRadius, mex, options.shift)
-
-	-- with shift the command stays active, and the picked type with it
-	if not options.shift then
-		selectedMex = nil
-		if WG.gridmenu then
-			WG.gridmenu.clearCategory()
-		end
-	end
+	issue(getAreaSpots(cmdX, cmdZ, cmdRadius), options.shift)
 	return true
 end
 
@@ -1505,6 +1714,7 @@ function widget:Update(dt)
 	-- before they activate the command
 	local isActive = cmd == CMD_AREA_MEX
 	if wasActive and not isActive then
+		line = nil
 		selectedMex = nil
 	end
 	wasActive = isActive
@@ -1542,7 +1752,7 @@ function widget:CommandsChanged()
 					customCommands[#customCommands + 1] = {
 						id = CMD_AREA_MEX,
 						type = CMDTYPE.ICON_AREA,
-						tooltip = "Define an area (with metal spots in it) to make metal extractors in",
+						tooltip = "Drag a line to make metal extractors along it. Scroll while dragging to change how far from it.\nHold alt to drag a circle.",
 						name = "Mex",
 						cursor = "areamex",
 						action = "areamex",
