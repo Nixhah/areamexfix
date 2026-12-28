@@ -22,7 +22,8 @@ With constructors selected, start area mex as usual (Z twice), then:
 - **Placement:** puts each extractor where the builder has to leave its route the least,
   and not on top of trees or rocks it would have to clear first.
 - **Direction:** along a line, the route starts where you started drawing and hardly ever doubles back.
-- **Reach:** spots your builders cannot get to are queued last, with a message.
+- **Reach:** each constructor only gets the spots it can get to, with a message about the others. In a mixed group,
+  bots, vehicles and planes each get their own route.
 
 In engine tests, metal arrived 3.1% earlier on average than with BAR's current area mex (median 1.5%), and 1.8%
 earlier than with paths queued by hand in high-rated 1v1 games. See [RESEARCH.md](RESEARCH.md) for details

@@ -215,11 +215,11 @@ local function getMexRadius(mex)
 	return radius
 end
 
----Selected builders that can make the extractor, grouped by unit type, largest group first.
----Each group starts from its builder nearest to the average position: that is somewhere a builder
----really is, while the average itself can be on a cliff or in the sea.
-local function getBuilderGroups(start, mex, useQueueEnd)
-	local groups, byDef, power = {}, {}, 0
+---Selected builders that can make the extractor, grouped by how they move: what a bot can climb, a vehicle may have
+---to go around, and a plane flies over. Each group starts from its builder nearest to its average position: that is
+---somewhere a builder really is, while the average itself can be on a cliff or in the sea.
+local function getBuilderGroups(mex, useQueueEnd)
+	local groups, byMove = {}, {}
 	for i = 1, #selectedUnits do
 		local id = selectedUnits[i]
 		local constructor = mexConstructors[id]
@@ -238,29 +238,36 @@ local function getBuilderGroups(start, mex, useQueueEnd)
 				x, _, z = spGetUnitPosition(id)
 			end
 			if x and z then
-				local group = byDef[defID]
+				local move = def.moveDef and def.moveDef.id or "air"
+				local group = byMove[move]
 				if not group then
-					group = { def = def, count = 0, nearest = math.huge }
-					byDef[defID] = group
+					group = { def = def, units = {}, positions = {}, power = 0 }
+					byMove[move] = group
 					groups[#groups + 1] = group
 				end
-				group.count = group.count + 1
-				power = power + def.buildSpeed
-				local pos = { x = x, z = z }
-				local dist = distance(pos, start)
-				if dist < group.nearest then
-					group.pos, group.nearest = pos, dist
+				if def.buildDistance < group.def.buildDistance then
+					group.def = def -- the one that has to come closest sets the pace
 				end
+				group.units[#group.units + 1] = id
+				group.positions[#group.positions + 1] = { x = x, z = z }
+				group.power = group.power + def.buildSpeed
 			end
 		end
 	end
-	table.sort(groups, function(a, b)
-		if a.count ~= b.count then
-			return a.count > b.count
+	for _, group in ipairs(groups) do
+		local x, z = 0, 0
+		for _, pos in ipairs(group.positions) do
+			x, z = x + pos.x / #group.positions, z + pos.z / #group.positions
 		end
-		return a.def.id < b.def.id
+		group.pos = math.getClosestPosition(x, z, group.positions)
+	end
+	table.sort(groups, function(a, b)
+		if #a.units ~= #b.units then
+			return #a.units > #b.units
+		end
+		return a.units[1] < b.units[1]
 	end)
-	return groups, power
+	return groups
 end
 
 ---How much longer a stretch takes than on dry, level ground: the engine slows units down uphill and in shallow
@@ -401,43 +408,40 @@ local function walkTo(from, pos, range, leg)
 	return (walked + dist - range) * slow, { x = from.x + (pos.x - from.x) * part, z = from.z + (pos.z - from.z) * part }
 end
 
----Splits off the sites that none of the builders can get to, and measures the way to the others.
+---Splits off the sites that the group cannot get to, and measures the way to the others.
 ---@return table[] reachable
 ---@return table[] unreachable
----@return table<table, number> approach path length to each reachable site, for the first group
-local function checkReach(route, groups, budget, gates)
+---@return table<table, number> approach path length to each reachable site
+local function checkReach(route, group, budget, gates)
 	local reachable, unreachable, approach = {}, {}, {}
+	local moveDef = group.def.moveDef
+	local canPath = moveDef and moveDef.id
 	for _, site in ipairs(route) do
-		local reached = false
-		for i, group in ipairs(groups) do
-			if not group.def.moveDef or not group.def.moveDef.id or not budget.take() then
-				reached = true -- it flies, or there is no time left to find out
-				break
+		local isReached = true -- also if it flies, if there is no time left to find out, or no answer
+		local length, pathEnd, points
+		if canPath and budget.take() then
+			length, pathEnd, points = requestPath(group, group.pos, site.spot)
+		end
+		if length then
+			local range = group.goalRadius + REACH_SLACK
+			local positions = placementsInRange(site, pathEnd, range)
+			if #positions == 0 and site.allPositions then
+				-- not from where another group builds it, but maybe from elsewhere
+				site.positions = site.allPositions
+				positions = placementsInRange(site, pathEnd, range)
 			end
-			local length, pathEnd, points = requestPath(group, group.pos, site.spot)
-			if not length then
-				reached = true -- no answer, for example as it is already in range
-				break
-			else
-				local positions = placementsInRange(site, pathEnd, group.goalRadius + REACH_SLACK)
-				if #positions > 0 then
-					if i == 1 then
-						local rest = distance(pathEnd, site.spot)
-						local effort = getPathEffort(group.def.moveDef, group.pos, points)
-						approach[site] = effort + rest
-						site.standing = pathEnd
-						gates.start[site] = describeLeg(group.pos, points, length, distance(group.pos, site.spot), rest, effort)
-					end
-					if #positions < #site.positions then
-						site.positions = positions
-						site.placement = math.getClosestPosition(site.spot.x, site.spot.z, positions)
-					end
-					reached = true
-					break
-				end
+			isReached = #positions > 0
+			if isReached then
+				local rest = distance(pathEnd, site.spot)
+				local effort = getPathEffort(moveDef, group.pos, points)
+				approach[site] = effort + rest
+				site.standing = pathEnd
+				gates.start[site] = describeLeg(group.pos, points, length, distance(group.pos, site.spot), rest, effort)
+				site.positions = positions
+				site.placement = math.getClosestPosition(site.spot.x, site.spot.z, positions)
 			end
 		end
-		local list = reached and reachable or unreachable
+		local list = isReached and reachable or unreachable
 		list[#list + 1] = site
 	end
 	return reachable, unreachable, approach
@@ -869,12 +873,9 @@ local function newPathBudget(siteCount)
 	}
 end
 
----Builders for the area, with the range they can build the extractor from. Nil if there are none.
-local function getBuilders(start, mex, facing, shift)
-	local groups, power = getBuilderGroups(start, mex, shift)
-	if not groups[1] or power <= 0 then
-		return
-	end
+---Builders for the area by how they move, with the range they can build the extractor from.
+local function getBuilders(mex, facing, shift)
+	local groups = getBuilderGroups(mex, shift)
 	local mexRadius = getMexRadius(mex)
 	for _, group in ipairs(groups) do
 		group.mex, group.facing = mex, facing
@@ -883,7 +884,7 @@ local function getBuilders(start, mex, facing, shift)
 		group.goalRadius = 0.9 * group.range
 		group.stopRange = math.max(0.7 * group.range, group.range - STOP_DELAY * group.def.speed)
 	end
-	return { groups = groups, main = groups[1], power = power }
+	return groups
 end
 
 local DIRECTIONS = 24
@@ -892,18 +893,16 @@ local OFF_CENTER = 0.05 -- small cost per elmo off the spot's center, so placeme
 ---Seconds a builder needs to clear away what is in the way of a placement. Builders reclaim trees, rocks and
 ---wrecks before they build, which often takes about as long as the extractor itself.
 local function getClearingTime(pos, main)
-	if not pos.clearing then
+	if not pos.clearing then -- reclaim time at a speed of 1, as builders differ
 		local _, featureID = Spring.TestBuildOrder(main.mex, pos.x, pos.y, pos.z, main.facing)
 		pos.clearing = 0
 		if featureID then
 			local _, _, _, _, left, reclaimTime = Spring.GetFeatureResources(featureID)
-			local speed = main.def.reclaimSpeed or main.def.buildSpeed
-			if left and reclaimTime and speed > 0 then
-				pos.clearing = left * reclaimTime / speed
-			end
+			pos.clearing = (left or 0) * (reclaimTime or 0)
 		end
 	end
-	return pos.clearing
+	local speed = main.def.reclaimSpeed or main.def.buildSpeed
+	return speed > 0 and pos.clearing / speed or 0
 end
 
 ---Placements on the rim of a spot, one per direction, and the one nearest its center: those in between
@@ -1116,21 +1115,14 @@ local function walkRoute(route, gatesBySite, main, buildTime, method)
 	return cost, found, placements
 end
 
----Reorders upstream's route for the earliest income. Sites no builder can get to go last.
-local function planRoute(route, builders, mex)
-	local main = builders.main
+---Reorders upstream's route for the earliest income, without the sites the group cannot get to.
+---@return table[] planned empty if it cannot get to any
+---@return table gates
+---@return table[] unreachable
+local function planRoute(route, main, mex)
 	local gates = { start = {} } -- by the site left and the site gone to
 	local budget = newPathBudget(#route)
-	local sites, unreachable, approach = checkReach(route, builders.groups, budget, gates)
-	if #sites == 0 then
-		return route, gates
-	end
-	if #unreachable > 0 then
-		Spring.Echo(
-			string.format("Area Mex: your builders may not be able to reach %d of %d spots, queued last", #unreachable, #route)
-		)
-	end
-
+	local sites, unreachable, approach = checkReach(route, main, budget, gates)
 	local planned = sites
 	if #sites > 1 then
 		local legs = measureLegs(sites, main, approach, budget, gates)
@@ -1138,7 +1130,7 @@ local function planRoute(route, builders, mex)
 		for i, site in ipairs(sites) do
 			worth[i] = site.spot.worth
 		end
-		local buildTime = UnitDefs[mex].buildTime / builders.power
+		local buildTime = UnitDefs[mex].buildTime / main.power
 		-- The legs above run from center to center. This follows the builder from stop to stop instead, which
 		-- makes a difference for spots that are not far apart compared to its build range.
 		local function evaluate(order)
@@ -1190,10 +1182,7 @@ local function planRoute(route, builders, mex)
 			gates[from][site], from = bestGates[i], site
 		end
 	end
-	for _, site in ipairs(unreachable) do
-		planned[#planned + 1] = site
-	end
-	return planned, gates
+	return planned, gates, unreachable
 end
 
 --------------------------------------------------------------------------------
@@ -1443,14 +1432,57 @@ local function mapCommandsToBuildingInfos(cmds)
 	return buildings
 end
 
----@param spots table[]
----@param progress table<table, number>? how far along a drawn line each spot is
-local function buildSpots(spots, mex, shift, progress)
-	local start = getAvgPositionOfValidBuilders(selectedUnits, mexConstructors, mex, shift)
-	if not start then
+---Gives a group its own queue. Like ApplyPreviewCmds of the resource spot builder, which always orders the whole
+---selection.
+local function giveGroupOrders(units, cmds, shift)
+	local _, _, meta = Spring.GetModKeyState()
+	for i, cmd in ipairs(cmds) do
+		local params = { cmd[2], cmd[3], cmd[4], cmd[5] }
+		if meta then -- at the front of the queue
+			Spring.GiveOrderToUnitArray(units, CMD.INSERT, { i - 1, -cmd[1], 0, unpack(params) }, { "alt" })
+		else
+			Spring.GiveOrderToUnitArray(units, -cmd[1], params, (shift or i > 1) and { "shift" } or {})
+		end
+	end
+end
+
+---Builders that cannot make the extractor help those that can, spread evenly.
+---@param groups table[] all that can make it, also those that got no orders: they should not follow anyone up a cliff
+local function giveGuardOrders(mainBuilders, groups, shift)
+	local _, _, meta = Spring.GetModKeyState()
+	if meta or #mainBuilders == 0 then
 		return
 	end
-	local facing = Spring.GetBuildFacing() or 1
+	local isMain, canBuild, count = {}, {}, 0
+	for _, id in ipairs(mainBuilders) do
+		isMain[id] = true
+	end
+	for _, group in ipairs(groups) do
+		for _, id in ipairs(group.units) do
+			canBuild[id] = true
+		end
+	end
+	for _, id in ipairs(selectedUnits) do
+		if mexConstructors[id] and not canBuild[id] then
+			local isGuarding = false
+			for _, cmd in ipairs(shift and spGetUnitCommands(id, 10) or {}) do
+				isGuarding = isGuarding or (cmd.id == CMD.GUARD and isMain[cmd.params[1]])
+			end
+			if not isGuarding then -- the same order again would cancel it
+				Spring.GiveOrderToUnit(id, CMD.GUARD, { mainBuilders[count % #mainBuilders + 1] }, shift and { "shift" } or {})
+				count = count + 1
+			end
+		end
+	end
+end
+
+---Route and placements for one group of builders, or for all of them if there is nothing to tell them apart by.
+---@param group table?
+---@param shared table<table, table> placements that other groups use already, by spot
+---@return table[] commands
+---@return integer skipped spots left out as the group cannot get there
+---@return boolean isStuck it cannot get to any of them, so the commands are for all
+local function planGroup(spots, start, mex, facing, shift, progress, group, shared)
 	local route = orderSpots(spots, start, mex, facing, shift)
 	if progress then
 		local first = math.huge
@@ -1461,27 +1493,87 @@ local function buildSpots(spots, mex, shift, progress)
 			site.progress = progress[site.spot] - first
 		end
 	end
-	local builders = Spring.RequestPath and getBuilders(start, mex, facing, shift)
-	local gates
-	if builders then
-		planPlacements(route, start, mex, facing)
-		for _, site in ipairs(route) do
-			site.upstream = site.placement
-			site.remaining = {} -- planPlacements runs again below, maybe in another order
-			site.placement = math.getClosestPosition(site.spot.x, site.spot.z, site.positions)
-		end
-		route, gates = planRoute(route, builders, mex)
+	if not group then
+		return planPlacements(route, start, mex, facing), 0, false
 	end
-	local sortedCmds = planPlacements(route, start, mex, facing)
-	if builders then
-		sortedCmds = refinePlacements(route, sortedCmds, builders.main, gates, mex, facing)
+
+	for _, site in ipairs(route) do
+		if shared[site.spot] then -- the same placement, so that they help each other
+			site.allPositions, site.positions = site.positions, { shared[site.spot] }
+			site.placement = shared[site.spot]
+		end
+	end
+	planPlacements(route, start, mex, facing)
+	for _, site in ipairs(route) do
+		site.upstream = site.placement
+		site.remaining = {} -- planPlacements runs again below, maybe in another order
+		site.placement = math.getClosestPosition(site.spot.x, site.spot.z, site.positions)
+	end
+	local planned, gates, unreachable = planRoute(route, group, mex)
+	if #planned == 0 and #route > 0 then
+		return planPlacements(route, start, mex, facing), #route, true
+	end
+	local commands = planPlacements(planned, start, mex, facing)
+	commands = refinePlacements(planned, commands, group, gates, mex, facing)
+	if #commands == #planned then
+		for i, site in ipairs(planned) do
+			shared[site.spot] = shared[site.spot] or { x = commands[i][2], y = commands[i][3], z = commands[i][4] }
+		end
+	end
+	return commands, #unreachable, false
+end
+
+---@param spots table[]
+---@param progress table<table, number>? how far along a drawn line each spot is
+local function buildSpots(spots, mex, shift, progress)
+	local start = getAvgPositionOfValidBuilders(selectedUnits, mexConstructors, mex, shift)
+	if not start then
+		return
+	end
+	local facing = Spring.GetBuildFacing() or 1
+	local groups = Spring.RequestPath and getBuilders(mex, facing, shift) or {}
+
+	local plans, shared, isAnyoneAble = {}, {}, false
+	for i = 1, math.max(1, #groups) do
+		local group = groups[i]
+		local from = start
+		if #groups > 1 then
+			from = { x = group.pos.x, z = group.pos.z, unitID = #group.units == 1 and group.units[1] or nil }
+		end
+		local commands, skipped, isStuck = planGroup(spots, from, mex, facing, shift, progress, group, shared)
+		plans[i] = { group = group, commands = commands, skipped = skipped, isStuck = isStuck }
+		isAnyoneAble = isAnyoneAble or not isStuck
 	end
 
 	local isBuildSplitActive = WG.build_split and WG.build_split.isActive()
-	if shift and isBuildSplitActive and #sortedCmds > 0 then
-		WG.build_split.splitBuildings(getSelectedBuilderIDs(), mapCommandsToBuildingInfos(sortedCmds), { "shift" })
-	else
-		WG.resource_spot_builder.ApplyPreviewCmds(sortedCmds, mexConstructors, shift)
+	local ordered = {}
+	for _, plan in ipairs(plans) do
+		local group, commands = plan.group, plan.commands
+		if plan.skipped > 0 then
+			local name = group.def.translatedHumanName or group.def.name or "builder"
+			local outcome = "skipped"
+			if plan.isStuck then
+				outcome = isAnyoneAble and "it gets no orders" or "ordered anyway"
+			end
+			Spring.Echo(string.format("Area Mex: %s cannot reach %d of the metal spots, %s", name, plan.skipped, outcome))
+		end
+		-- One that can do nothing leaves it to the others. If none can, do as told: an order should not be ignored.
+		if #commands > 0 and not (plan.isStuck and isAnyoneAble) then
+			if shift and isBuildSplitActive then
+				local units = #groups > 1 and group.units or getSelectedBuilderIDs()
+				WG.build_split.splitBuildings(units, mapCommandsToBuildingInfos(commands), { "shift" })
+			elseif #groups > 1 then
+				giveGroupOrders(group.units, commands, shift)
+				for _, id in ipairs(group.units) do
+					ordered[#ordered + 1] = id
+				end
+			else
+				WG.resource_spot_builder.ApplyPreviewCmds(commands, mexConstructors, shift)
+			end
+		end
+	end
+	if #groups > 1 then
+		giveGuardOrders(ordered, groups, shift)
 	end
 end
 

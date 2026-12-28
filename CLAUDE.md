@@ -52,7 +52,7 @@ fixed, what was measured, and which improvements are worth making.
   and read it with `tests/summarise.py OUT`. Rerun it after any change to ordering or placement.
 - `tests/sandbox/` runs the whole widget in plain Lua 5.1 with real map layouts, without the engine and with hardly any
   memory. Use it first. `smoke.py` covers unusual situations, `whole.py` compares versions with BAR.
-- `line.py` there tests drawing a line. How it looks and feels can only be checked by the user in the game.
+- `groups.py` there tests mixed selections, `line.py` drawing a line. How it looks and feels can only be checked by the user in the game.
 - **Test large areas too.** Players draw areas with 20 mexes; early tests stopped at 9 and missed a weak spot.
 - **Do not use the `nocost` cheat in tests:** it makes building instant and inflates every result. The runner
   gives large starting resources instead. Check that a T1 mex takes about 20 s.

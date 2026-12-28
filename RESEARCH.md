@@ -199,7 +199,10 @@ A cap or time budget is needed so that worst case does not cause a visible stutt
 ## How the widget works
 
 1. Upstream's code finds the spots, the legal placements and its greedy order.
-2. **Reach:** a path to each spot. Those no selected builder can reach go last, with a message.
+2. **Reach:** builders are grouped by how they move, and each group gets its own route and queue. Spots a group cannot
+   get to are left out, with a message. If no group can get to any, the order is given anyway. Groups use the same
+   placement for a spot where they can. Tested in the sandbox only (`tests/sandbox/groups.py`), with bots, vehicles and
+   planes; hovercraft, amphibious units and ships are untested.
 3. **Order:** paths between the spots, with slope and water, then exact search up to 9 spots and iterated
    local search from there on. The best few orders are then walked through with real paths from where the builder will
    be standing, and the cheapest is taken. Upstream's order is always among them.

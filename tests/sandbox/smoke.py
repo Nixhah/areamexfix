@@ -19,8 +19,9 @@ for n in map(int,sys.argv[2:]):
         ps,clk,nq,err=whole.run(src,[x[0] for x in q],[x[1] for x in q],(3000,1000),0.1,1) if n else (whole.run(src,[],[],(3000,1000),0.1,1))
         spots={min(range(len(q)),key=lambda i:math.dist(q[i][0][:2],p)) for p in ps} if q else set()
         want=0 if k=='no build options' else n
+        if k=='half unreachable':
+            can=sum(x[0][0]<=4000 for x in q);want=can or n   # none reachable: ordered anyway
         ov=sum(abs(a[0]-b[0])<64 and abs(a[1]-b[1])<64 for i,a in enumerate(ps) for b in ps[i+1:])
         if len(ps)!=want or len(spots)!=want or ov: res.append(f'PROBLEM {k}: {len(ps)} orders, {len(spots)} spots, {ov} overlaps')
-        if k=='half unreachable' and n>=7:
-            far=[p[0]>4000 for p in ps];res.append('unreachable last: %s, message: %s'%(far==sorted(far),err[:1]))
+        if k=='half unreachable' and err: res.append(err[0])
     print(round(time.time()%1000,1),n,"spots:",res or 'all fine')
