@@ -6,7 +6,7 @@ function widget:GetInfo()
 	return { name = "Area Mex Replay Race", desc = "", author = "", date = "", license = "GPL", layer = 9999, enabled = true }
 end
 
-local MAX_FRAMES = 30 * 600
+local MAX_FRAMES = 30 * 900
 local out, thread, spots
 local versions, testBuilders = {}, {}
 local finished = {}
@@ -141,7 +141,7 @@ local function cleanUp()
 			return isMex(def) or testBuilders[def.name]
 		end)
 	end
-	-- By order, as repeated "remove" cheats were lost. Wrecks would slow down the next run, so count them.
+	-- By order, as repeated "remove" cheats were lost.
 	for _, id in ipairs(leftovers()) do
 		Spring.GiveOrderToUnit(id, CMD.SELFD, {}, {})
 	end
@@ -150,13 +150,21 @@ local function cleanUp()
 	end, 15) then
 		error("cleanup failed")
 	end
-	wait(30)
-	for _, f in ipairs(finished) do
-		for _, id in ipairs(Spring.GetFeaturesInCylinder(f.x, f.z, 48)) do
-			if FeatureDefs[Spring.GetFeatureDefID(id)].name:find("mex") then
-				log("WARNING\tmex wreck left behind")
-			end
+	wait(10)
+	-- Builders reclaim what is in the way first, so a wreck costs the next run up to 20 seconds
+	Spring.SendCommands("luarules clearwrecks")
+	local function countWrecks()
+		local count = 0
+		for _, id in ipairs(Spring.GetAllFeatures()) do
+			local category = FeatureDefs[Spring.GetFeatureDefID(id)].customParams.category
+			count = count + ((category == "corpses" or category == "heaps") and 1 or 0)
 		end
+		return count
+	end
+	if not waitUntil(function()
+		return countWrecks() == 0
+	end) then
+		log("WARNING\t%d wrecks left behind", countWrecks())
 	end
 end
 
@@ -165,18 +173,25 @@ local function run(which, builderName, start, params, expected, case)
 	local unit = spawn(builderName, start)
 	finished = {}
 	local timer = Spring.GetTimer()
-	if which == "player" then
-		for i, o in ipairs(case.orders) do
-			Spring.GiveOrderToUnit(unit, -UnitDefNames[case.mex].id, { o[1], Spring.GetGroundHeight(o[1], o[2]), o[2], o[3] }, i > 1 and { "shift" } or {})
+	local function give()
+		if which == "player" then
+			for i, o in ipairs(case.orders) do
+				Spring.GiveOrderToUnit(unit, -UnitDefNames[case.mex].id, { o[1], Spring.GetGroundHeight(o[1], o[2]), o[2], o[3] }, i > 1 and { "shift" } or {})
+			end
+		else
+			versions[which]:SelectionChanged({ unit })
+			versions[which]:CommandNotify(GameCMD.AREA_MEX, params, { shift = false })
 		end
-	else
-		versions[which]:SelectionChanged({ unit })
-		versions[which]:CommandNotify(GameCMD.AREA_MEX, params, { shift = false })
 	end
+	give()
 	local ms = Spring.DiffTimers(Spring.GetTimer(), timer, true)
-	waitUntil(function()
+	local function arrived()
 		return hasOrders(unit)
-	end)
+	end
+	if not waitUntil(arrived) then
+		give() -- orders are lost now and then
+		waitUntil(arrived)
+	end
 	local begin = Spring.GetGameFrame()
 	if not hasOrders(unit) then
 		log("WARNING\tno orders arrived")
@@ -204,7 +219,7 @@ local function main()
 	wait(30)
 	-- a slice of the cases can be picked, to spread them over several runs
 	local cases, from, to = VFS.Include("LuaUI/Widgets/cases.lua")
-	Spring.SendCommands("cheat 1", "globallos", "nocost 1", "setmaxspeed 60", "setminspeed 60")
+	Spring.SendCommands("cheat 1", "globallos", "setmaxspeed 60", "setminspeed 60")
 	wait(30)
 	spots = WG.resource_spot_finder.metalSpotsList
 	versions.upstream = load("LuaUI/Widgets/cmd_area_mex.lua", VFS.ZIP)

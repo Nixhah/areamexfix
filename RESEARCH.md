@@ -9,54 +9,71 @@ December 2026. Game version `test-32368-452d1d6`, engine `recoil_2026.09.03`. Th
    better *position on each spot*. The *order* of spots is still greedy, on straight-line distance.
 2. **This widget changes both.** It orders spots by real path distance for the earliest income, and places
    each mex by where the builder really stops.
-3. **Against upstream's current version**, metal arrives 4.3% earlier on average (median 2.0%). Against
-   the older centered placement it is 8.9% (median 6.4%), of which upstream's own change gives 4.6%.
-4. **Against paths that strong 1v1 players queued by hand**, metal arrives 4.4% earlier on average
-   (median 2.9%). Upstream's current version manages 1.8%.
+3. **Against upstream's current version**, metal arrives 3.1% earlier on average (median 1.5%), and it is
+   rarely worse. Against the older centered placement it is 5.1% (median 3.6%); upstream's own change
+   gives 2.1% of that.
+4. **Against paths that strong 1v1 players queued by hand**, metal arrives 1.8% earlier on average
+   (median 1.5%). Upstream's current version manages 1.1%.
 5. **Not done yet:** splitting work between several builders.
 
 "Earlier" means less *metal delay*: the sum of `worth × time finished` over the mexes.
 
 ## Results in the engine
 
-Real builders carried out the orders in the headless engine, on an empty map without enemies and with free
-construction. Two runs with identical orders differ by about 1 to 2%, sometimes 4%.
+Real builders carried out the orders in the headless engine, at normal build times, on an empty map without
+enemies and with plenty of resources.
+
+**An earlier version of this page claimed 4.3% and 4.4%. Those numbers were wrong:** the test used a cheat for
+free construction, which also made building instant. A T1 mex really takes about 20 s, which no route shortens.
 
 ### Against area mex (`tests/race_widget.lua`)
 
-84 comparable races on 9 maps, 3 to 9 mexes, T1 bot and vehicle constructors.
+51 comparable races on 9 maps, 3 to 9 mexes, T1 bot and vehicle constructors.
 
 | Compared with upstream now | Races | Metal delay saved, mean | Median | Better by 1%+ | Worse by 1%+ |
 |---|---|---|---|---|---|
-| All | 84 | 4.3% | 2.0% | 52 | 14 |
-| Same order: only placement differs | 43 | 1.1% | 1.0% | 21 | 7 |
-| Different order | 41 | 7.6% | 5.0% | 31 | 7 |
+| All | 51 | 3.1% | 1.5% | 30 | 2 |
+| Same order: only placement differs | 19 | 0.6% | 0.4% | 7 | 1 |
+| Different order | 32 | 4.5% | 1.9% | 23 | 1 |
 
-Single results range from 15% worse to 60% better. The big wins are mostly routes where the greedy order
-sends the builder the long way around. Eight more races were not comparable: one side did not finish
-the same number of mexes, because of unreachable spots or a lost test order.
+Single results range from 1.8% worse to 30% better. The mean is pulled up by a few areas where the greedy
+order sends the builder a long way around. Six more races were not comparable: spots out of reach, or
+orders lost by the test. Two of the nine maps were cut short by the test's memory guard.
 
 ### Against hand-queued paths (`research/replay_race_widget.lua`)
 
-Source: 26 public duels from BAR's replay service, both players at 27 OS or more, played on the same
-game version. A path counts as hand-queued if a builder got 3 or more mexes in a row, each at a different
-moment. There were 127 of those from non-commander builders, and 111 orders by area mex. 66 paths of 3 to
-9 mexes from 21 games were compared: same map, builder type, start and spots.
+Source: public duels from BAR's replay service, both players at 27 OS or more, played on the same game version.
+A path counts as hand-queued if a builder got 3 or more mexes in a row, each at a different moment. In 26 games
+there were 127 of those from non-commander builders, and 111 orders by area mex. 52 paths from 14 games were
+compared: same map, builder type, start and spots. None were used to tune the widget. The rest were left out
+because the memory guard stopped the run, not because of their results.
 
 | Compared with the player | Metal delay saved, mean | Median | Better by 1%+ | About equal | Worse by 1%+ |
 |---|---|---|---|---|---|
-| Upstream now | 1.8% | 1.5% | 39 | 15 | 12 |
-| **This widget** | **4.4%** | **2.9%** | **56** | **8** | **2** |
-| Upstream now, where the widget keeps the player's order (42) | 0.2% | 1.1% | 22 | 10 | 10 |
-| **This widget, same 42** | **2.4%** | **2.1%** | **34** | **7** | **1** |
+| Upstream now | 1.1% | 0.6% | 21 | 23 | 8 |
+| **This widget** | **1.8%** | **1.5%** | **34** | **17** | **1** |
+| Upstream now, where the widget keeps the player's order (28) | 0.5% | 0.5% | 7 | 17 | 4 |
+| **This widget, same 28** | **1.1%** | **1.2%** | **15** | **13** | **0** |
 
-- The widget picked the same order as the player in 42 of 66 paths. There, its placement alone was
-  better than the player's.
+- Strong players are close to the best possible already. The widget mostly saves them the clicking.
 - Players choose with things in mind that this does not measure: safety, contesting a spot first, a tower
   that has to cover the mex. A slower path in this table is not necessarily a worse decision.
-- Left out: 16 paths too close to where the test's idle enemy stands, and 4 that not all three finished.
-  In two of those the test lost the widget's orders; on a rerun it built as many as the others.
-- Paths with other buildings queued in between were cut at that point, so long mixed queues are missing.
+- 11 paths were skipped as they were too close to where the test's idle enemy stands, and 2 could not be finished
+  by anyone. Paths with other buildings queued in between were cut at that point.
+
+### How well the widget predicts travel
+
+Measured per leg on tuning maps, by comparing predicted with real times:
+
+| Found | Effect |
+|---|---|
+| Uphill slope and shallow water explain why builders seem slower than their top speed | Typical error per leg for vehicles went from 1.3 s to 0.6 s |
+| Trees and rocks under a placement are reclaimed first | 15 to 23 s lost each time; the widget now places around them |
+| Spots in water or on ledges give no path when asked from their center | One 114 s walk was taken for about 30 s; paths now start where the builder can stand |
+| Turning costs nothing measurable, even for vehicles | Not modeled |
+| Builders stop about 0.3 s of travel inside build range | Modeled |
+
+The debris benefit is understated in the races: the first builder there clears it for the others.
 
 ## How the current command works
 
@@ -159,12 +176,13 @@ A cap or time budget is needed so that worst case does not cause a visible stutt
 
 1. Upstream's code finds the spots, the legal placements and its greedy order.
 2. **Reach:** a path to each spot. Those no selected builder can reach go last, with a message.
-3. **Order:** paths between the spots, then the best order by exact search up to 9 spots, and by local search
-   from there on. It is refined with a model that walks from stop to stop, with build range.
-4. **Placement:** for that order, the cheapest combination of placements in the same model, including the
-   direction paths take around obstacles. Mexes that would overlap go back to upstream's placement.
-5. Path queries and searching have time budgets. Typical cost is 5 ms, 27 ms at most in the races, 50 ms
-   for 21 spots, and up to 180 ms for a whole map with 134 spots.
+3. **Order:** paths between the spots, with slope and water, then exact search up to 9 spots and local search
+   from there on. The best few orders are then walked through with real paths from where the builder will
+   be standing, and the cheapest is taken. Upstream's order is always among them.
+4. **Placement:** for that order, the cheapest combination of placements: least walking, nothing to clear away
+   first, and near the center if it makes no difference. Mexes that would overlap go back to upstream's.
+5. Everything has a time budget. The median was 16 ms per command and the most 54 ms in the races.
+   A whole map with over 100 spots took up to 180 ms in an earlier version.
 
 ## Online play
 
@@ -177,7 +195,7 @@ default. The only way into those games is to get the change into BAR itself.
 1. **Try it in real games.** Nothing here was tested by a person playing.
 2. **Several builders:** score "together" against "split", and take the better one. As an option at first.
 3. **Offer it upstream**, probably as two pull requests: order, then placement.
-4. **Later:** slope and turning in travel times, danger, covering mexes with a tower.
+4. **Later:** danger, covering mexes with a tower.
 
 ## Related upstream work
 

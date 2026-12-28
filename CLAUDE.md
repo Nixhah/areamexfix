@@ -50,12 +50,17 @@ fixed, what was measured, and which improvements are worth making.
 - `tests/race_widget.lua` checks the search, legality and overlaps, then races ours against BAR's. Run it with
   `BAR_WIDGETS="cmd_area_mex_pathing.lua tests/race_widget.lua" BAR_TIMEOUT=170 research/run_probe.sh OUT "Map"`
   and read it with `tests/summarise.py OUT`. Rerun it after any change to ordering or placement.
+- **Do not use the `nocost` cheat in tests:** it makes building instant and inflates every result. The runner
+  gives large starting resources instead. Check that a T1 mex takes about 20 s.
+- Tune on the race maps and keep the replay paths for judging the result.
 - Harness traps: above about 80x speed orders lag by seconds, repeated `remove` cheats get lost, and an order
-  is occasionally lost ("no orders arrived"). Rerun before blaming the widget.
+  is occasionally lost ("no orders arrived"). Map debris on a spot is only there for the first run. Rerun before
+  blaming the widget.
 - `research/run_probe.sh` runs the real engine headless without touching the BAR folder. Never point
   the engine's data dir at the real folder: it rewrites `springsettings.cfg`.
-- One headless run took about 30 s and up to 6 GB of memory on the largest map. Check free memory
-  before running two at once; three at once probably exhausted a 15 GB machine.
+- **Run one engine at a time.** Each takes 3 to 6 GB, and the user works and plays on this machine. Wait for 7 GB
+  available, and kill your own engine if less than about 1.8 GB is left. Keep maps and results out of `/tmp`,
+  which is in memory; `.local/` is ignored by git.
 - Say clearly what was tested headless, what was tested in game, and what was not tested.
 
 ## License

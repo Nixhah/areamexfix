@@ -58,6 +58,13 @@ numallies=0;
 {
 numallies=0;
 }
+[modoptions]
+{
+startmetal=10000;
+startenergy=10000;
+startmetalstorage=20000;
+startenergystorage=20000;
+}
 }
 X
   (cd "$w" && timeout "${BAR_TIMEOUT:-120}" "$engine/spring-headless" --isolation --isolation-dir "$data" --write-dir "$w" "$w/script.txt" > out.log 2>&1) || echo "$map: engine exit $?"

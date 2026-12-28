@@ -185,8 +185,13 @@ local MAX_PATH_QUERIES = 400
 local PATH_BUDGET_MS = 40 -- a typical area needs 1 to 7 ms
 local SEARCH_BUDGET_MS = 30 -- only reached with dozens of spots
 local REACH_SLACK = 24 -- paths end on a coarse grid
-local STOP_RANGE = 0.95 -- share of build range the builder ends up at; it checks a few times per second
-local GATE = 200 -- how far from the ends of a path around an obstacle its direction is taken
+local STOP_DELAY = 0.3 -- seconds it keeps going once in build range; measured, as is the next
+local LEG_OVERHEAD = 1.2 -- seconds lost to starting and stopping
+local WADE_DEPTH = 4 -- up to here water does not slow units down, from gamedata/movedefs.lua
+local TERRAIN_STEP = 48 -- how often slope and water are looked at along a path
+local GATE = 200 -- how far from the ends of a path around an obstacle its direction is taken, at most
+local MAX_CANDIDATES = 8 -- orders that are walked through with real paths before choosing one
+local MAX_CHECK_QUERIES = 90
 local DETOUR = 1.05 -- longer than the straight line by this much counts as going around something
 
 local function elapsedMs(timer)
@@ -251,6 +256,50 @@ local function getBuilderGroups(start, mex, useQueueEnd)
 	return groups, power
 end
 
+---How much longer a stretch takes than on dry, level ground: the engine slows units down uphill and in shallow
+---water (GroundSpeedMod and GetDepthMod in the engine source). Measured to matter more than anything else here.
+---@return number length on level ground that takes as long
+local function getEffort(moveDef, from, to)
+	local length = distance(from, to)
+	if length < 1 or moveDef.smClass == 3 then -- a ship
+		return length
+	end
+	local steps = math.ceil(length / TERRAIN_STEP)
+	local dirX, dirZ = (to.x - from.x) / length, (to.z - from.z) / length
+	local isGround = moveDef.smClass ~= 2 -- hovercraft do not mind water
+	local sum = 0
+	for i = 1, steps do
+		local part = (i - 0.5) / steps
+		local x, z = from.x + (to.x - from.x) * part, from.z + (to.z - from.z) * part
+		local height = Spring.GetGroundHeight(x, z)
+		local factor = 1
+		if height > 0 or isGround then
+			local nx, _, nz, slope = Spring.GetGroundNormal(x, z)
+			local flat = math.sqrt(nx * nx + nz * nz)
+			if flat > 0.001 then
+				local uphill = math.max(0, -(nx * dirX + nz * dirZ) / flat)
+				factor = 1 + uphill * slope * moveDef.slopeMod
+			end
+			if height < -WADE_DEPTH then
+				factor = factor * (1 - (moveDef.depthMod or 0) * height)
+			end
+		end
+		sum = sum + factor
+	end
+	return sum * length / steps
+end
+
+---Effort over a whole path, one way or the other.
+local function getPathEffort(moveDef, from, points, backwards)
+	local sum, last = 0, from
+	for i = 1, #points do
+		local point = { x = points[i][1], z = points[i][3] }
+		sum = sum + (backwards and getEffort(moveDef, point, last) or getEffort(moveDef, last, point))
+		last = point
+	end
+	return sum
+end
+
 ---Asks the engine for a path. Unreachable goals give a path to the closest point it could get to.
 ---@return number? length up to the end of the path
 ---@return { x: number, z: number }? pathEnd
@@ -308,37 +357,41 @@ local function pointAlong(from, points, wanted)
 	return last
 end
 
----For a leg that goes around something: the points where it leaves and arrives, and the way in between.
----Nil if it is about straight.
-local function findGate(from, points, length, straight, rest)
-	if length > 2.5 * GATE and length + rest > straight * DETOUR then
+---What is kept of a leg: how slow the ground is and, if it goes around something, the points where it leaves
+---and arrives and the way in between.
+local function describeLeg(from, points, length, straight, rest, effort)
+	local slow = length > 0 and effort / length or 1
+	if length + rest > straight * DETOUR and length + rest > straight + 16 then
+		local gate = math.min(GATE, length / 4)
 		return {
-			out = pointAlong(from, points, GATE),
-			into = pointAlong(from, points, length - GATE),
-			between = length - 2 * GATE,
+			out = pointAlong(from, points, gate),
+			into = pointAlong(from, points, length - gate),
+			between = length - 2 * gate,
+			slow = slow,
 		}
 	end
+	return { slow = slow }
 end
 
 ---Walks from one stop until the placement is in range.
----@return number walked
+---@return number walked as on level ground
 ---@return { x: number, z: number } stop
-local function walkTo(from, pos, range, gate)
-	local walked = 0
+local function walkTo(from, pos, range, leg)
+	local walked, slow = 0, leg and leg.slow or 1
 	local dist = distance(from, pos)
 	if dist <= range then
 		return 0, from
 	end
-	if gate then
-		walked = distance(from, gate.out) + gate.between
-		from = gate.into
+	if leg and leg.out then
+		walked = distance(from, leg.out) + leg.between
+		from = leg.into
 		dist = distance(from, pos)
 		if dist <= range then
-			return walked, from
+			return walked * slow, from
 		end
 	end
 	local part = (dist - range) / dist
-	return walked + dist - range, { x = from.x + (pos.x - from.x) * part, z = from.z + (pos.z - from.z) * part }
+	return (walked + dist - range) * slow, { x = from.x + (pos.x - from.x) * part, z = from.z + (pos.z - from.z) * part }
 end
 
 ---Splits off the sites that none of the builders can get to, and measures the way to the others.
@@ -363,8 +416,10 @@ local function checkReach(route, groups, budget, gates)
 				if #positions > 0 then
 					if i == 1 then
 						local rest = distance(pathEnd, site.spot)
-						approach[site] = length + rest
-						gates.start[site] = findGate(group.pos, points, length, distance(group.pos, site.spot), rest)
+						local effort = getPathEffort(group.def.moveDef, group.pos, points)
+						approach[site] = effort + rest
+						site.standing = pathEnd
+						gates.start[site] = describeLeg(group.pos, points, length, distance(group.pos, site.spot), rest, effort)
 					end
 					if #positions < #site.positions then
 						site.positions = positions
@@ -381,7 +436,7 @@ local function checkReach(route, groups, budget, gates)
 	return reachable, unreachable, approach
 end
 
----Travel distances between sites; index 0 is the start. The shortest legs are asked for first, as they are
+---Travel distances between sites, as on level ground; index 0 is the start. The shortest legs are asked for first, as they are
 ---the ones a good route uses. What the budget leaves out is estimated from the detours seen so far.
 local function measureLegs(sites, group, approach, budget, gates)
 	local legs, pairsByLength = { [0] = {} }, {}
@@ -410,20 +465,33 @@ local function measureLegs(sites, group, approach, budget, gates)
 			local siteA, siteB = sites[pair[1]], sites[pair[2]]
 			local a, b = siteA.spot, siteB.spot
 			local length, pathEnd, points = requestPath(group, a, b)
+			if not length and siteA.standing then
+				a = siteA.standing -- spots in water or on a ledge can be built, but not walked on
+				length, pathEnd, points = requestPath(group, a, b)
+			end
 			if not length or distance(pathEnd, b) > group.goalRadius + REACH_SLACK then
-				length, pathEnd, points = requestPath(group, b, a) -- an extractor on the first spot can block the way out
-				a, b = b, a
+				-- An extractor on the first spot can block the way out too, so try it the other way around
+				a, b = siteB.spot, siteA.spot
 				siteA, siteB = siteB, siteA
+				length, pathEnd, points = requestPath(group, a, b)
+				if not length and siteA.standing then
+					a = siteA.standing
+					length, pathEnd, points = requestPath(group, a, b)
+				end
 			end
 			if length and distance(pathEnd, b) <= group.goalRadius + REACH_SLACK then
 				local rest = distance(pathEnd, b)
-				pair[4] = length + rest
-				local gate = findGate(a, points, length, pair[3], rest)
-				if gate then
-					gates[siteA][siteB] = gate
-					gates[siteB][siteA] = { out = gate.into, into = gate.out, between = gate.between }
+				local there = getPathEffort(group.def.moveDef, a, points)
+				local back = getPathEffort(group.def.moveDef, a, points, true)
+				record(pair[3], (there + back) / 2 + rest)
+				pair[4], pair[5] = there + rest, back + rest
+				if siteA ~= sites[pair[1]] then
+					pair[4], pair[5] = pair[5], pair[4]
 				end
-				record(pair[3], pair[4])
+				local leg = describeLeg(a, points, length, pair[3], rest, there)
+				gates[siteA][siteB] = leg
+				gates[siteB][siteA] =
+					{ out = leg.into, into = leg.out, between = leg.between, slow = length > 0 and back / length or 1 }
 			end
 		end
 	end
@@ -432,8 +500,8 @@ local function measureLegs(sites, group, approach, budget, gates)
 		legs[0][i] = legs[0][i] or distance(group.pos, site.spot) * detour
 	end
 	for _, pair in ipairs(pairsByLength) do
-		local length = pair[4] or pair[3] * detour
-		legs[pair[1]][pair[2]], legs[pair[2]][pair[1]] = length, length
+		local estimate = pair[3] * detour
+		legs[pair[1]][pair[2]], legs[pair[2]][pair[1]] = pair[4] or estimate, pair[5] or estimate
 	end
 	return legs
 end
@@ -591,6 +659,47 @@ local function findOrder(count, legs, worth, speed, buildTime, evaluate)
 	return best, bestCost
 end
 
+---The best order and its neighbors: every order with one site moved elsewhere.
+---@return table[] orders cheapest first, the one passed in and the given one (sites 1, 2, 3...) always included
+local function shortlist(order, evaluate, limit)
+	local count = #order
+	local given, seen, orders = {}, {}, {}
+	for i = 1, count do
+		given[i] = i
+	end
+	local function add(candidate, keep)
+		local key = table.concat(candidate, " ")
+		if not seen[key] then
+			seen[key] = true
+			orders[#orders + 1] = { order = candidate, cost = keep and -1 or evaluate(candidate) }
+		end
+	end
+	add(order, true)
+	add(given, true)
+	if count <= 2 * EXACT_MAX_SITES then
+		for from = 1, count do
+			for to = 1, count do
+				if from ~= to then
+					local candidate = {}
+					for i = 1, count do
+						candidate[i] = order[i]
+					end
+					table.insert(candidate, to, taremove(candidate, from))
+					add(candidate)
+				end
+			end
+		end
+	end
+	table.sort(orders, function(a, b)
+		return a.cost < b.cost
+	end)
+	local list = {}
+	for i = 1, math.min(#orders, math.max(2, limit)) do
+		list[i] = orders[i].order
+	end
+	return list
+end
+
 local function newPathBudget()
 	local queries, timer = 0, Spring.GetTimer()
 	return {
@@ -602,18 +711,216 @@ local function newPathBudget()
 end
 
 ---Builders for the area, with the range they can build the extractor from. Nil if there are none.
-local function getBuilders(start, mex, shift)
+local function getBuilders(start, mex, facing, shift)
 	local groups, power = getBuilderGroups(start, mex, shift)
 	if not groups[1] or power <= 0 then
 		return
 	end
 	local mexRadius = getMexRadius(mex)
 	for _, group in ipairs(groups) do
+		group.mex, group.facing = mex, facing
 		group.range = group.def.buildDistance + mexRadius
 		-- CBuilderCAI::MoveInBuildRange asks for a path that ends within 90% of build range
 		group.goalRadius = 0.9 * group.range
+		group.stopRange = math.max(0.7 * group.range, group.range - STOP_DELAY * group.def.speed)
 	end
 	return { groups = groups, main = groups[1], power = power }
+end
+
+local DIRECTIONS = 24
+local OFF_CENTER = 0.05 -- small cost per elmo off the spot's center, so placements only move for a reason
+
+---Seconds a builder needs to clear away what is in the way of a placement. Builders reclaim trees, rocks and
+---wrecks before they build, which often takes about as long as the extractor itself.
+local function getClearingTime(pos, main)
+	if not pos.clearing then
+		local _, featureID = Spring.TestBuildOrder(main.mex, pos.x, pos.y, pos.z, main.facing)
+		pos.clearing = 0
+		if featureID then
+			local _, _, _, _, left, reclaimTime = Spring.GetFeatureResources(featureID)
+			local speed = main.def.reclaimSpeed or main.def.buildSpeed
+			if left and reclaimTime and speed > 0 then
+				pos.clearing = left * reclaimTime / speed
+			end
+		end
+	end
+	return pos.clearing
+end
+
+---Placements on the rim of a spot, one per direction, and the one nearest its center: those in between
+---are never much better. Where something is in the way, the furthest clear one in that direction comes along.
+local function pickCandidates(site, main)
+	local furthest, clear, candidates = {}, {}, {}
+	local positions = site.positions
+	local function add(list, direction, pos, reach)
+		if not list[direction] or reach > list[direction].reach then
+			list[direction] = { pos = pos, reach = reach }
+		end
+	end
+	local function getDirection(pos)
+		local dx, dz = pos.x - site.spot.x, pos.z - site.spot.z
+		local direction = math.floor((math.atan2(dz, dx) / (2 * math.pi) + 0.5) * DIRECTIONS) % DIRECTIONS
+		return direction, dx * dx + dz * dz
+	end
+	if #positions <= DIRECTIONS then
+		return positions
+	end
+	for _, pos in ipairs(positions) do
+		local direction, reach = getDirection(pos)
+		add(furthest, direction, pos, reach)
+	end
+	local center = math.getClosestPosition(site.spot.x, site.spot.z, positions)
+	local isBlocked = getClearingTime(center, main) > 0
+	candidates[1] = center
+	for direction = 0, DIRECTIONS - 1 do
+		if furthest[direction] then
+			local pos = furthest[direction].pos
+			candidates[#candidates + 1] = pos
+			isBlocked = getClearingTime(pos, main) > 0 or isBlocked
+		end
+	end
+	if isBlocked then
+		for _, pos in ipairs(positions) do
+			if getClearingTime(pos, main) == 0 then
+				local direction, reach = getDirection(pos)
+				add(clear, direction, pos, reach)
+			end
+		end
+		for direction = 0, DIRECTIONS - 1 do
+			if clear[direction] and clear[direction].pos ~= furthest[direction].pos then
+				candidates[#candidates + 1] = clear[direction].pos
+			end
+		end
+	end
+	return candidates
+end
+
+---Placements that keep the builder closest to its line, for sites in this order. Neighbors may overlap.
+---Each leg counts for the worth still waiting on it.
+---@return table[] chosen
+---@return fun(placements: table[]): number cost
+local function choosePlacements(route, gates, main)
+	local count, range = #route, main.stopRange
+	local waiting = {}
+	for i = count, 1, -1 do
+		waiting[i] = (waiting[i + 1] or 0) + route[i].spot.worth
+	end
+	-- What a placement costs whatever way the builder comes from, as walking distance
+	local function siteCost(i, pos)
+		local clearing = getClearingTime(pos, main) * main.def.speed
+		return (distance(pos, route[i].spot) * OFF_CENTER + clearing) * waiting[i]
+	end
+	local function placementCost(placements)
+		local cost, from = 0, main.pos
+		for i = 1, count do
+			local walked, stop = walkTo(from, placements[i], range, gates[i])
+			cost = cost + walked * waiting[i] + siteCost(i, placements[i])
+			from = stop
+		end
+		return cost
+	end
+
+	-- Cheapest way to have built up to each candidate, one spot at a time
+	local states = { { cost = 0, stop = main.pos } }
+	for i, site in ipairs(route) do
+		site.candidates = site.candidates or pickCandidates(site, main)
+		local nextStates = {}
+		for _, pos in ipairs(site.candidates) do
+			local best
+			for _, state in ipairs(states) do
+				local walked, stop = walkTo(state.stop, pos, range, gates[i])
+				local cost = state.cost + walked * waiting[i]
+				if not best or cost < best.cost then
+					best = { cost = cost, stop = stop, pos = pos, previous = state }
+				end
+			end
+			best.cost = best.cost + siteCost(i, pos)
+			nextStates[#nextStates + 1] = best
+		end
+		states = nextStates
+	end
+	local state = states[1]
+	for _, other in ipairs(states) do
+		if other.cost < state.cost then
+			state = other
+		end
+	end
+	local chosen = {}
+	for i = count, 1, -1 do
+		chosen[i], state = state.pos, state.previous
+	end
+	return chosen, placementCost
+end
+
+---Gates for the legs of a route, from those known between sites.
+local function routeGates(route, gatesBySite)
+	local gates = {}
+	for i, site in ipairs(route) do
+		local from = i == 1 and gatesBySite.start or gatesBySite[route[i - 1]]
+		gates[i] = from and from[site]
+	end
+	return gates
+end
+
+---Follows a path until the placement is in range, so that the stop is somewhere the builder can stand.
+---@return number walked
+---@return { x: number, z: number } stop
+local function followPath(from, points, pos, range)
+	local walked, last = 0, from
+	for i = 1, #points do
+		local point = { x = points[i][1], z = points[i][3] }
+		if distance(point, pos) <= range then
+			local low, high = 0, 1 -- the part of this stretch that is walked
+			for _ = 1, 6 do
+				local middle = (low + high) / 2
+				local x, z = last.x + (point.x - last.x) * middle, last.z + (point.z - last.z) * middle
+				if distance({ x = x, z = z }, pos) <= range then
+					high = middle
+				else
+					low = middle
+				end
+			end
+			local stop = { x = last.x + (point.x - last.x) * high, z = last.z + (point.z - last.z) * high }
+			return walked + distance(last, stop), stop
+		end
+		walked, last = walked + distance(last, point), point
+	end
+	return walked, last
+end
+
+---Walks a route with the engine's paths from where the builder will really be standing, which can be around
+---the corner already. The gates found are more precise too, so they come along for the final placements.
+---@return number cost sum of worth * time finished
+---@return table gates by leg
+local function walkRoute(route, gatesBySite, main, buildTime)
+	local gates = routeGates(route, gatesBySite)
+	local placements = choosePlacements(route, gates, main)
+	local range = main.stopRange
+	local canPath = main.def.moveDef and main.def.moveDef.id
+	local stop, time, cost, found = main.pos, 0, 0, {}
+	for i, site in ipairs(route) do
+		local pos, walked = placements[i], nil
+		if canPath and distance(stop, pos) > range then
+			local length, pathEnd, points = requestPath(main, stop, pos)
+			local rest = length and distance(pathEnd, pos)
+			if length and rest <= main.goalRadius + REACH_SLACK then
+				local from = stop
+				walked, stop = followPath(from, points, pos, range)
+				-- close enough for the last few steps that are not walked
+				local effort = getPathEffort(main.def.moveDef, from, points)
+				found[i] = describeLeg(from, points, length, distance(from, pos), rest, effort)
+				walked = walked * found[i].slow
+			end
+		end
+		if not walked then
+			walked, stop = walkTo(stop, pos, range, gates[i])
+			found[i] = gates[i]
+		end
+		time = time + (walked > 0 and LEG_OVERHEAD or 0) + walked / main.def.speed + buildTime
+		time = time + getClearingTime(pos, main)
+		cost = cost + time * site.spot.worth
+	end
+	return cost, found
 end
 
 ---Reorders upstream's route for the earliest income. Sites no builder can get to go last.
@@ -638,8 +945,7 @@ local function planRoute(route, builders, mex)
 		for i, site in ipairs(sites) do
 			worth[i] = site.spot.worth
 		end
-		local speed, buildTime = main.def.speed, UnitDefs[mex].buildTime / builders.power
-		local range = main.range * STOP_RANGE
+		local buildTime = UnitDefs[mex].buildTime / builders.power
 		-- The legs above run from center to center. This follows the builder from stop to stop instead, which
 		-- makes a difference for spots that are not far apart compared to its build range.
 		local function evaluate(order)
@@ -647,16 +953,29 @@ local function planRoute(route, builders, mex)
 			for i = 1, #order do
 				local site = sites[order[i]]
 				local walked
-				walked, stop = walkTo(stop, site.spot, range, last[site])
-				time = time + walked / speed + buildTime
+				walked, stop = walkTo(stop, site.spot, main.stopRange, last[site])
+				time = time + (walked > 0 and LEG_OVERHEAD or 0) + walked / main.def.speed + buildTime
 				cost, last = cost + time * site.spot.worth, gates[site]
 			end
 			return cost
 		end
-		local order = findOrder(#sites, legs, worth, speed, buildTime, evaluate)
-		planned = {}
-		for i, site in ipairs(order) do
-			planned[i] = sites[site]
+		local order = findOrder(#sites, legs, worth, main.def.speed, buildTime + LEG_OVERHEAD, evaluate)
+		-- Both are estimates, so the best few are walked through before choosing one
+		local orders = shortlist(order, evaluate, math.min(MAX_CANDIDATES, math.floor(MAX_CHECK_QUERIES / #sites)))
+		local bestCost, bestGates ---@type number?, table?
+		for _, candidate in ipairs(orders) do
+			local candidateRoute = {}
+			for i, site in ipairs(candidate) do
+				candidateRoute[i] = sites[site]
+			end
+			local cost, found = walkRoute(candidateRoute, gates, main, buildTime)
+			if not bestCost or cost < bestCost * 0.999 then
+				planned, bestCost, bestGates = candidateRoute, cost, found
+			end
+		end
+		local from = "start"
+		for i, site in ipairs(planned) do
+			gates[from][site], from = bestGates[i], site
 		end
 	end
 	for _, site in ipairs(unreachable) do
@@ -673,95 +992,17 @@ end
 -- This part follows the builder from stop to stop, and picks placements that keep it close to its line.
 --------------------------------------------------------------------------------
 
-local DIRECTIONS = 24
-local OFF_CENTER = 0.05 -- small cost per elmo off the spot's center, so placements only move for a reason
-
----Placements on the rim of a spot, one per direction, and the one nearest its center: those in between
----are never much better.
-local function pickCandidates(site)
-	if #site.positions <= DIRECTIONS then
-		return site.positions
-	end
-	local furthest, candidates = {}, {}
-	for _, pos in ipairs(site.positions) do
-		local dx, dz = pos.x - site.spot.x, pos.z - site.spot.z
-		local reach = dx * dx + dz * dz
-		local direction = math.floor((math.atan2(dz, dx) / (2 * math.pi) + 0.5) * DIRECTIONS) % DIRECTIONS
-		if not furthest[direction] or reach > furthest[direction].reach then
-			furthest[direction] = { pos = pos, reach = reach }
-		end
-	end
-	for direction = 0, DIRECTIONS - 1 do
-		if furthest[direction] then
-			candidates[#candidates + 1] = furthest[direction].pos
-		end
-	end
-	candidates[#candidates + 1] = math.getClosestPosition(site.spot.x, site.spot.z, site.positions)
-	return candidates
-end
-
----Improves upstream's placements for the order they are in. Each leg counts for the worth still waiting on it.
+---Improves upstream's placements for the order they are in.
 ---@return table[] commands
 local function refinePlacements(route, commands, main, gatesBySite, mex, facing)
 	local count = #route
 	if count == 0 or #commands ~= count then
 		return commands -- some spots had no room, keep what upstream made of it
 	end
-	local range = main.range * STOP_RANGE
-	local gates = {}
-	for i, site in ipairs(route) do
-		local from = i == 1 and gatesBySite.start or gatesBySite[route[i - 1]]
-		gates[i] = from and from[site]
-	end
-	local waiting = {}
-	for i = count, 1, -1 do
-		waiting[i] = (waiting[i + 1] or 0) + route[i].spot.worth
-	end
-	local function offCenter(i, pos)
-		return distance(pos, route[i].spot) * OFF_CENTER * waiting[i]
-	end
-	local function routeWalk(placements)
-		local cost, from = 0, main.pos
-		for i = 1, count do
-			local walked, stop = walkTo(from, placements[i], range, gates[i])
-			cost = cost + walked * waiting[i] + offCenter(i, placements[i])
-			from = stop
-		end
-		return cost
-	end
-
+	local chosen, placementCost = choosePlacements(route, routeGates(route, gatesBySite), main)
 	local given = {}
 	for i, site in ipairs(route) do
 		given[i] = site.placement
-	end
-
-	-- Cheapest way to have built up to each candidate, one spot at a time
-	local states = { { cost = 0, stop = main.pos } }
-	for i, site in ipairs(route) do
-		local nextStates = {}
-		for _, pos in ipairs(pickCandidates(site)) do
-			local best
-			for _, state in ipairs(states) do
-				local walked, stop = walkTo(state.stop, pos, range, gates[i])
-				local cost = state.cost + walked * waiting[i]
-				if not best or cost < best.cost then
-					best = { cost = cost, stop = stop, pos = pos, previous = state }
-				end
-			end
-			best.cost = best.cost + offCenter(i, pos)
-			nextStates[#nextStates + 1] = best
-		end
-		states = nextStates
-	end
-	local state = states[1]
-	for _, other in ipairs(states) do
-		if other.cost < state.cost then
-			state = other
-		end
-	end
-	local chosen = {}
-	for i = count, 1, -1 do
-		chosen[i], state = state.pos, state.previous
 	end
 
 	-- Neighboring spots can leave too little room for both: those keep, or go back to, upstream's placement,
@@ -787,7 +1028,7 @@ local function refinePlacements(route, commands, main, gatesBySite, mex, facing)
 		end
 	end
 
-	if routeWalk(chosen) >= routeWalk(given) then
+	if placementCost(chosen) >= placementCost(given) then
 		return commands
 	end
 	for i, pos in ipairs(chosen) do
@@ -995,7 +1236,7 @@ local function buildArea(cmdX, cmdZ, cmdRadius, mex, shift)
 
 	local facing = Spring.GetBuildFacing() or 1
 	local route = orderSpots(spots, start, mex, facing, shift)
-	local builders = Spring.RequestPath and getBuilders(start, mex, shift)
+	local builders = Spring.RequestPath and getBuilders(start, mex, facing, shift)
 	local gates
 	if builders then
 		route, gates = planRoute(route, builders, mex)
