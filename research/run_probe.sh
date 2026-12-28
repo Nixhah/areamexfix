@@ -1,6 +1,6 @@
 #!/bin/bash
-# Usage: run_probe.sh OUT_DIR "Map Name" ["Map Name" ...]
-# Runs probe_widget.lua in BAR's headless engine, one map at a time (about 20 s each).
+# Usage: [BAR_WIDGETS="a.lua b.lua"] run_probe.sh OUT_DIR "Map Name" ["Map Name" ...]
+# Runs probe_widget.lua (or the given widgets) in BAR's headless engine, one map at a time (about 20 s each).
 # Nothing is written to the BAR data folder: game content is symlinked into OUT_DIR/.data and the
 # engine is isolated there. Passing the real folder makes the engine rewrite springsettings.cfg.
 set -eu
@@ -9,12 +9,13 @@ bar=${BAR_DATA:-$HOME/.var/app/info.beyondallreason.bar/data}
 engine=$(ls -d "$bar"/engine/recoil_* | sort | tail -1)
 mkdir -p "$1"; out=$(cd "$1" && pwd); shift
 game=${BAR_GAME:?set BAR_GAME, e.g. "Beyond All Reason test-32368-452d1d6"}
+widgets=${BAR_WIDGETS:-$here/probe_widget.lua}
 data=$out/.data; mkdir -p "$data/cache"
 for d in packages pool maps rapid; do ln -sfn "$bar/$d" "$data/$d"; done
 for d in base AI; do ln -sfn "$engine/$d" "$data/$d"; done   # without base/, start scripts fail to parse
 for map in "$@"; do
   w=$out/$(echo "$map" | tr -c 'A-Za-z0-9\n' _); mkdir -p "$w/LuaUI/Widgets" "$w/LuaUI/Config"
-  cp "$here/probe_widget.lua" "$w/LuaUI/Widgets/"
+  cp $widgets "$w/LuaUI/Widgets/"
   cat > "$w/script.txt" <<X
 [game]
 {
@@ -59,6 +60,6 @@ numallies=0;
 }
 }
 X
-  (cd "$w" && timeout 120 "$engine/spring-headless" --isolation --isolation-dir "$data" --write-dir "$w" "$w/script.txt" > out.log 2>&1) || echo "$map: engine exit $?"
-  grep -q '^END' "$w"/LuaUI/Config/probe.txt && echo "$map: ok"
+  (cd "$w" && timeout "${BAR_TIMEOUT:-120}" "$engine/spring-headless" --isolation --isolation-dir "$data" --write-dir "$w" "$w/script.txt" > out.log 2>&1) || echo "$map: engine exit $?"
+  grep -q '^END' "$w"/LuaUI/Config/*.txt && echo "$map: ok"
 done

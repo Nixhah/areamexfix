@@ -4,7 +4,12 @@
 
 Build a widget for [Beyond All Reason](https://www.beyondallreason.info/) (BAR) that improves the
 **area mex** command by doing better metal extractor pathing: given the builders and a circle, choose
-the order (and assignment) of mexes that gets them built with less walking and earlier income.
+the order, placement and assignment of mexes that gets them built with less walking and earlier income.
+Where each mex sits on its spot matters to the user as much as the order: it is a main reason that queueing
+by hand used to be better.
+
+The widget is `cmd_area_mex_pathing.lua`. It is upstream's file plus two marked sections, so upstream changes
+can be carried over with a diff.
 
 Read [RESEARCH.md](RESEARCH.md) first. It covers how the current command works, what upstream already
 fixed, what was measured, and which improvements are worth making.
@@ -34,12 +39,19 @@ fixed, what was measured, and which improvements are worth making.
   build menus call, and `handler = true`, which adding the command button needs.
 - **Reuse `WG.resource_spot_builder` and `WG.resource_spot_finder`** for spots, legal placements,
   upgrades and issuing orders. Do not reimplement them.
-- Games with the `allowuserwidgets` or `allowunitcontrolwidgets` options off will not run this widget.
+- **Unit control can be off** (`allowunitcontrolwidgets`, seen in about a quarter of duels). Keep
+  `control = true` and the conditional `replaces`: without the condition, players would have no area mex at
+  all in those games. Do not look for ways around the setting.
 
 ## Testing
 
 - Pure ordering logic should be testable outside the game. Upstream's
   `spec/luaui/Widgets/cmd_area_mex_spec.lua` shows how to mock the widget environment.
+- `tests/race_widget.lua` checks the search, legality and overlaps, then races ours against BAR's. Run it with
+  `BAR_WIDGETS="cmd_area_mex_pathing.lua tests/race_widget.lua" BAR_TIMEOUT=170 research/run_probe.sh OUT "Map"`
+  and read it with `tests/summarise.py OUT`. Rerun it after any change to ordering or placement.
+- Harness traps: above about 80x speed orders lag by seconds, repeated `remove` cheats get lost, and an order
+  is occasionally lost ("no orders arrived"). Rerun before blaming the widget.
 - `research/run_probe.sh` runs the real engine headless without touching the BAR folder. Never point
   the engine's data dir at the real folder: it rewrites `springsettings.cfg`.
 - One headless run took about 30 s and up to 6 GB of memory on the largest map. Check free memory

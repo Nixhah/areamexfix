@@ -5,15 +5,58 @@ December 2026. Game version `test-32368-452d1d6`, engine `recoil_2026.09.03`. Th
 
 ## Summary
 
-1. **Upstream improved this command a week before this was written.** [#10443] (merged 2026-12-21) now picks
-   the best build *position on each spot*. It did not change how the *order* of spots is chosen.
-2. **The order is still greedy**, and uses straight-line distance, ignoring cliffs and water.
-3. **Swapping in a smarter algorithm on straight-line distance is not worth it.** The gain comes from
-   real path distance, which widgets can get from the engine cheaply.
-4. **The average gain is modest.** The current order is already optimal for income in 59% of sampled
-   areas. The benefit is concentrated in larger areas and in maps with obstacles.
-5. **Two gaps look more valuable than ordering alone:** splitting work between several builders, and
-   spots the builder cannot reach.
+1. **Upstream improved area mex a week before this was written.** [#10443] (merged 2026-12-21) picks a
+   better *position on each spot*. The *order* of spots is still greedy, on straight-line distance.
+2. **This widget changes both.** It orders spots by real path distance for the earliest income, and places
+   each mex by where the builder really stops.
+3. **Against upstream's current version**, metal arrives 4.3% earlier on average (median 2.0%). Against
+   the older centered placement it is 8.9% (median 6.4%), of which upstream's own change gives 4.6%.
+4. **Against paths that strong 1v1 players queued by hand**, metal arrives 4.4% earlier on average
+   (median 2.9%). Upstream's current version manages 1.8%.
+5. **Not done yet:** splitting work between several builders.
+
+"Earlier" means less *metal delay*: the sum of `worth × time finished` over the mexes.
+
+## Results in the engine
+
+Real builders carried out the orders in the headless engine, on an empty map without enemies and with free
+construction. Two runs with identical orders differ by about 1 to 2%, sometimes 4%.
+
+### Against area mex (`tests/race_widget.lua`)
+
+84 comparable races on 9 maps, 3 to 9 mexes, T1 bot and vehicle constructors.
+
+| Compared with upstream now | Races | Metal delay saved, mean | Median | Better by 1%+ | Worse by 1%+ |
+|---|---|---|---|---|---|
+| All | 84 | 4.3% | 2.0% | 52 | 14 |
+| Same order: only placement differs | 43 | 1.1% | 1.0% | 21 | 7 |
+| Different order | 41 | 7.6% | 5.0% | 31 | 7 |
+
+Single results range from 15% worse to 60% better. The big wins are mostly routes where the greedy order
+sends the builder the long way around. Eight more races were not comparable: one side did not finish
+the same number of mexes, because of unreachable spots or a lost test order.
+
+### Against hand-queued paths (`research/replay_race_widget.lua`)
+
+Source: 26 public duels from BAR's replay service, both players at 27 OS or more, played on the same
+game version. A path counts as hand-queued if a builder got 3 or more mexes in a row, each at a different
+moment. There were 127 of those from non-commander builders, and 111 orders by area mex. 66 paths of 3 to
+9 mexes from 21 games were compared: same map, builder type, start and spots.
+
+| Compared with the player | Metal delay saved, mean | Median | Better by 1%+ | About equal | Worse by 1%+ |
+|---|---|---|---|---|---|
+| Upstream now | 1.8% | 1.5% | 39 | 15 | 12 |
+| **This widget** | **4.4%** | **2.9%** | **56** | **8** | **2** |
+| Upstream now, where the widget keeps the player's order (42) | 0.2% | 1.1% | 22 | 10 | 10 |
+| **This widget, same 42** | **2.4%** | **2.1%** | **34** | **7** | **1** |
+
+- The widget picked the same order as the player in 42 of 66 paths. There, its placement alone was
+  better than the player's.
+- Players choose with things in mind that this does not measure: safety, contesting a spot first, a tower
+  that has to cover the mex. A slower path in this table is not necessarily a worse decision.
+- Left out: 16 paths too close to where the test's idle enemy stands, and 4 that not all three finished.
+  In two of those the test lost the widget's orders; on a rerun it built as many as the others.
+- Paths with other buildings queued in between were cut at that point, so long mixed queues are missing.
 
 ## How the current command works
 
@@ -42,7 +85,9 @@ Source: [`cmd_area_mex.lua`][area], [`api_resource_spot_builder.lua`][builder].
 | Build Split chunks the greedy route | Ignores where each builder stands |
 | Guard or unit-target orders at the end of a queue have no position | Shift planning falls back to where the builder is now |
 
-## Measurements
+## First measurements, from a model
+
+Made before the widget existed, to see whether it was worth building.
 
 `research/` holds the tools. A probe widget ran in the real headless engine on 18 installed maps and
 sampled 40 areas per map, each with 3 to 9 spots, for a T1 bot and a T1 vehicle constructor (1440
@@ -94,7 +139,7 @@ A cap or time budget is needed so that worst case does not cause a visible stutt
 
 ### Limits of these numbers
 
-- Model only: no orders were given and no builder was watched walking a route.
+- Model only: no orders were given.
 - Legs run center to center. The gains of #10443's placement step are not modeled, for any order.
 - Time assumes top speed: no slopes, turning, acceleration or traffic. That matters most for vehicles.
 - Circles and starts are random, not taken from real games. T2, hover, sea and air were not measured.
@@ -110,19 +155,29 @@ A cap or time budget is needed so that worst case does not cause a visible stutt
 - Aircraft have no `moveDef`: use straight-line distance.
 - The pathfinder minimizes travel time, not length. Weighting legs by slope would be more accurate.
 
-## Recommended plan
+## How the widget works
 
-1. **Replacement widget with earliest-income order on real paths.** Keep upstream's placement step
-   after it. The exact method (subset dynamic programming) is practical to about 10 spots; above that,
-   use greedy plus local swaps, and never return an order scoring worse than the current one.
-2. **Reachability:** put unreachable spots last or skip them, and tell the player. Skipping silently
-   would look like a bug.
-3. **Several builders:** start from each builder's own position, score "together" against "split", and
-   take the better one. This changes behavior players rely on, so make it an option at first.
-4. **Validate in the real engine** by giving both orders to real builders headless and timing them.
-5. **Later:** slope-aware times, danger avoidance, refining order and placement together.
+1. Upstream's code finds the spots, the legal placements and its greedy order.
+2. **Reach:** a path to each spot. Those no selected builder can reach go last, with a message.
+3. **Order:** paths between the spots, then the best order by exact search up to 9 spots, and by local search
+   from there on. It is refined with a model that walks from stop to stop, with build range.
+4. **Placement:** for that order, the cheapest combination of placements in the same model, including the
+   direction paths take around obstacles. Mexes that would overlap go back to upstream's placement.
+5. Path queries and searching have time budgets. Typical cost is 5 ms, 27 ms at most in the races, 50 ms
+   for 21 spots, and up to 180 ms for a whole map with 134 spots.
 
-Step 1 could be offered upstream, since it only changes how `orderSpots` measures and searches.
+## Online play
+
+The widget gives orders, so it declares `control = true`. Games with `allowunitcontrolwidgets` off refuse
+it, and it then leaves BAR's own area mex in place. Of 170 recent duels, 39 had it off. The setting is on by
+default. The only way into those games is to get the change into BAR itself.
+
+## Next steps
+
+1. **Try it in real games.** Nothing here was tested by a person playing.
+2. **Several builders:** score "together" against "split", and take the better one. As an option at first.
+3. **Offer it upstream**, probably as two pull requests: order, then placement.
+4. **Later:** slope and turning in travel times, danger, covering mexes with a tower.
 
 ## Related upstream work
 
