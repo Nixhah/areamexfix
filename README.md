@@ -12,9 +12,11 @@ With constructors selected, start area mex as usual (Z twice), then:
 | Drag a line | Make mexes along it, in the direction you draw, up to 600 to either side |
 | Scroll while dragging | Change that distance. It is remembered |
 | Click | Take every spot within that distance |
-| Alt-drag | Draw the usual circle. The minimap also gives a circle |
+| Alt-drag | Draw the usual circle |
 | Hold shift | Add to the queue |
-| Press another mouse button while dragging | Cancel |
+| Press another mouse button or escape while dragging | Cancel |
+
+All of this works on the minimap too, except that scrolling zooms the minimap there, and a click does nothing.
 
 ## What it does better
 

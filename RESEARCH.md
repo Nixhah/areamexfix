@@ -218,6 +218,10 @@ within range of it is taken. Each spot has a position along the line. Legs that 
 skip ahead that much at the start, get a large extra cost, so the usual search follows the line without a separate
 method. Tested in the sandbox only (`tests/sandbox/line.py`): the headless engine has no mouse and draws nothing.
 
+BAR's picture-in-picture minimap (`gui_pip.lua`) shows a circle for area mex whenever the command is active and the
+button is down, wherever that is, and it takes the mouse before other widgets. So the command is put away while drawing,
+and lines on that minimap are followed by looking at the mouse on every update.
+
 ## Online play
 
 The widget gives orders, so it declares `control = true`. Games with `allowunitcontrolwidgets` off refuse

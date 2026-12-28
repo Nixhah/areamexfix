@@ -1600,7 +1600,10 @@ end
 -- Drawing a line
 --
 -- Dragging with the command active draws the way the builder should go, and takes every spot within range of it.
--- Scrolling meanwhile changes the range. Holding alt gives the usual circle, and so does the minimap.
+-- Scrolling meanwhile changes the range. Holding alt gives the usual circle.
+--
+-- The command is put away while drawing, as the picture-in-picture minimap shows a circle for it otherwise. That
+-- minimap also takes the mouse for itself, so lines on it are followed by looking at the mouse on every update.
 --------------------------------------------------------------------------------
 
 local DEFAULT_LINE_RANGE = 600
@@ -1608,7 +1611,11 @@ local MIN_LINE_RANGE, MAX_LINE_RANGE, LINE_RANGE_STEP = 100, 3000, 50
 local LINE_POINT_SPACING = 32
 
 local lineRange = DEFAULT_LINE_RANGE
-local line ---@type { points: table[], length: number, nearest: table<table, table>, x: number, y: number }?
+local line ---@type { points: table[], length: number, nearest: table<table, table>, x: number, y: number, inPip: boolean?, inMiniMap: boolean? }?
+local pipPress ---@type { x: number, y: number }? where the mouse went down on the picture-in-picture minimap
+local wasLeftDown = false
+local framesReleased = 0
+local DRAG_PIXELS = 5 -- up to here it is a click, as in gui_pip.lua
 
 ---Takes a piece of the line into account: how close it comes to each spot, and how far along that is.
 local function measureLinePiece(from, to, lengthBefore)
@@ -1628,8 +1635,63 @@ local function measureLinePiece(from, to, lengthBefore)
 	end
 end
 
+---Area of the picture-in-picture minimap on the screen, nil if it is not used.
+---@return number? left
+---@return number? bottom
+---@return number? right
+---@return number? top
+local function getPipBounds()
+	local map = WG.minimap
+	if not (map and map.isPipMinimapActive and map.isPipMinimapActive() and map.getScreenBounds and map.getVisibleWorldArea) then
+		return
+	end
+	local left, bottom, right, top = map.getScreenBounds()
+	if not left or not bottom or not right or not top or right <= left or top <= bottom then
+		return
+	end
+	-- The bounds can include a strip below the map. The map itself has the proportions of what it shows.
+	local worldLeft, worldRight, worldBottom, worldTop = map.getVisibleWorldArea()
+	local width, depth = math.abs(worldRight - worldLeft), math.abs(worldTop - worldBottom)
+	local rotation = Spring.GetMiniMapRotation and Spring.GetMiniMapRotation() or 0
+	if math.abs(math.sin(rotation)) > 0.7 then
+		width, depth = depth, width
+	end
+	local height = (right - left) * depth / math.max(1, width)
+	if height < top - bottom and height > 0.7 * (top - bottom) then
+		bottom = top - height
+	end
+	return left, bottom, right, top
+end
+
+local function isInPip(x, y)
+	local left, bottom, right, top = getPipBounds()
+	return left ~= nil and x >= left and x <= right and y >= bottom and y <= top
+end
+
+---@return [number, number, number]? position on the map, as PipToWorldCoords in gui_pip.lua
+local function getPipPosition(x, y)
+	if not isInPip(x, y) then
+		return
+	end
+	local left, bottom, right, top = getPipBounds()
+	local dx, dy = (x - left) / (right - left) - 0.5, (y - bottom) / (top - bottom) - 0.5
+	local rotation = Spring.GetMiniMapRotation and Spring.GetMiniMapRotation() or 0
+	local cos, sin = math.cos(-rotation), math.sin(-rotation)
+	dx, dy = dx * cos - dy * sin + 0.5, dx * sin + dy * cos + 0.5
+	local worldLeft, worldRight, worldBottom, worldTop = WG.minimap.getVisibleWorldArea()
+	local worldX = worldLeft + (worldRight - worldLeft) * dx
+	local worldZ = worldBottom + (worldTop - worldBottom) * dy
+	return { worldX, Spring.GetGroundHeight(worldX, worldZ), worldZ }
+end
+
 local function addLinePoint(x, y, spacing)
-	local _, pos = Spring.TraceScreenRay(x, y, true, false, false, true)
+	local pos
+	if line.inPip then
+		pos = getPipPosition(x, y)
+	else
+		local _
+		_, pos = Spring.TraceScreenRay(x, y, true, line.inMiniMap or false, false, true)
+	end
 	if not pos then
 		return
 	end
@@ -1660,42 +1722,20 @@ local function getLineSpots()
 	return spots, progress
 end
 
--- As in cmd_extractor_snap.lua: over the menus the cursor is the plain arrow
-local function isOverInterface(x, y)
-	return Spring.IsAboveMiniMap(x, y) or Spring.GetMouseCursor() == "cursornormal"
-end
-
-function widget:MousePress(x, y, button)
-	if line then
-		line = button == 1 and line or nil -- another button cancels
-		return true
-	end
-	if button ~= 1 or metalMap or select(2, spGetActiveCommand()) ~= CMD_AREA_MEX or isOverInterface(x, y) then
-		return false
-	end
-	if Spring.GetModKeyState() then -- alt
-		return false
-	end
-	line = { points = {}, length = 0, nearest = {}, x = x, y = y }
+---@return boolean isStarted
+local function startLine(x, y, inPip, inMiniMap)
+	line = { points = {}, length = 0, nearest = {}, x = x, y = y, inPip = inPip, inMiniMap = inMiniMap }
 	addLinePoint(x, y, 0)
 	if #line.points == 0 then
 		line = nil
 		return false
 	end
+	framesReleased = 0
+	Spring.SetActiveCommand(0)
 	return true
 end
 
-function widget:MouseMove(x, y)
-	if line then
-		line.x, line.y = x, y
-		addLinePoint(x, y, LINE_POINT_SPACING)
-	end
-end
-
-function widget:MouseRelease(x, y, button)
-	if not line or button ~= 1 then
-		return -1
-	end
+local function finishLine(x, y)
 	addLinePoint(x, y, 1)
 	local spots, progress = getLineSpots()
 	line = nil
@@ -1707,10 +1747,88 @@ function widget:MouseRelease(x, y, button)
 		spots = WG.skip_allied_upgrade.filterOutAlliedSpots(spots, mexBuildings)
 	end
 	issue(spots, shift, progress)
-	if not shift then
-		Spring.SetActiveCommand(0)
+	if shift then
+		Spring.SetActiveCommand("areamex") -- for the next one
+	end
+end
+
+local function isDrawable()
+	local isAltDown = Spring.GetModKeyState()
+	return not metalMap and not isAltDown and select(2, spGetActiveCommand()) == CMD_AREA_MEX
+end
+
+---Follows lines on the picture-in-picture minimap, which does not let others have the mouse.
+local function updatePipLine()
+	local x, y, isLeftDown, _, isRightDown = Spring.GetMouseState()
+	if isLeftDown and not wasLeftDown and not line then
+		pipPress = isInPip(x, y) and isDrawable() and { x = x, y = y } or nil
+	end
+	wasLeftDown = isLeftDown
+	if pipPress then
+		local isDragged = math.max(math.abs(x - pipPress.x), math.abs(y - pipPress.y)) > DRAG_PIXELS
+		if not isLeftDown then
+			pipPress = nil -- a click, which is up to the minimap
+		elseif isDragged and not line then
+			local press = pipPress
+			pipPress = nil
+			if isDrawable() then
+				startLine(press.x, press.y, true)
+			end
+		end
+	end
+	if not line then
+		return
+	end
+	if line.inPip then
+		if isRightDown then
+			line = nil
+		elseif isLeftDown then
+			line.x, line.y = x, y
+			addLinePoint(x, y, LINE_POINT_SPACING)
+		else
+			finishLine(x, y)
+		end
+	elseif not isLeftDown then
+		-- MouseRelease comes first, unless it got lost
+		framesReleased = framesReleased + 1
+		if framesReleased > 3 then
+			line = nil
+		end
+	end
+end
+
+function widget:MousePress(x, y, button)
+	if line then
+		line = button == 1 and line or nil -- another button cancels
+		return true
+	end
+	-- Over the menus the cursor is the plain arrow, as cmd_extractor_snap.lua has it
+	if button ~= 1 or not isDrawable() or isInPip(x, y) or Spring.GetMouseCursor() == "cursornormal" then
+		return false
+	end
+	return startLine(x, y, false, Spring.IsAboveMiniMap(x, y))
+end
+
+function widget:MouseMove(x, y)
+	if line and not line.inPip then
+		line.x, line.y = x, y
+		addLinePoint(x, y, LINE_POINT_SPACING)
+	end
+end
+
+function widget:MouseRelease(x, y, button)
+	if line and not line.inPip and button == 1 then
+		finishLine(x, y)
 	end
 	return -1
+end
+
+function widget:KeyPress(key)
+	if line and key == 27 then -- escape: there is no command to cancel meanwhile
+		line = nil
+		return true
+	end
+	return false
 end
 
 function widget:MouseWheel(up)
@@ -1747,6 +1865,44 @@ function widget:DrawWorld()
 	gl.LineWidth(1)
 	gl.Color(1, 1, 1, 1)
 	gl.DepthTest(true)
+end
+
+---Shows the line on the minimap, also when it is drawn in the world. The picture-in-picture minimap calls this too.
+function widget:DrawInMiniMap(sizeX, sizeY)
+	if not line then
+		return
+	end
+	local rotation = Spring.GetMiniMapRotation and Spring.GetMiniMapRotation() or 0
+	local quarter = math.floor(rotation / math.pi * 2 + 0.5) % 4
+	local function toMiniMap(x, z)
+		local partX, partZ = x / Game.mapSizeX, z / Game.mapSizeZ
+		if quarter == 1 then
+			partX, partZ = partZ, 1 - partX
+		elseif quarter == 2 then
+			partX, partZ = 1 - partX, 1 - partZ
+		elseif quarter == 3 then
+			partX, partZ = 1 - partZ, partX
+		end
+		return partX * sizeX, (1 - partZ) * sizeY
+	end
+	local points, spots = line.points, getLineSpots()
+	gl.Color(1, 0.85, 0.2, 1)
+	gl.LineWidth(2)
+	gl.BeginEnd(GL.LINE_STRIP, function()
+		for _, point in ipairs(points) do
+			gl.Vertex(toMiniMap(point[1], point[3]))
+		end
+	end)
+	for _, spot in ipairs(spots) do
+		gl.BeginEnd(GL.LINE_LOOP, function()
+			for i = 0, 11 do
+				local angle = i * math.pi / 6
+				gl.Vertex(toMiniMap(spot.x + 90 * math.cos(angle), spot.z + 90 * math.sin(angle)))
+			end
+		end)
+	end
+	gl.LineWidth(1)
+	gl.Color(1, 1, 1, 1)
 end
 
 function widget:DrawScreen()
@@ -1801,12 +1957,12 @@ end
 
 -- Adjust map view mode as needed
 function widget:Update(dt)
+	updatePipLine()
 	local _, cmd, _ = spGetActiveCommand()
 	-- drop the picked mex type when the command is cancelled; only on leaving it, as the menus set the type
 	-- before they activate the command
-	local isActive = cmd == CMD_AREA_MEX
+	local isActive = cmd == CMD_AREA_MEX or line ~= nil -- it is put away while drawing
 	if wasActive and not isActive then
-		line = nil
 		selectedMex = nil
 	end
 	wasActive = isActive
