@@ -4,7 +4,7 @@ function widget:GetInfo()
 	return {
 		name = "Area Mex Pathing",
 		desc = "Draw a line to build metal extractors along it, on a fast route. Improves the area mex command.",
-		author = "Nixhah",
+		author = "Nixha",
 		date = "December 29, 2026",
 		version = "1.0.0",
 		license = "GNU GPL, v2 or later",
