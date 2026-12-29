@@ -10,7 +10,8 @@ by hand used to be better.
 
 The widget is in `cmd_area_mex_pathing/`, laid out as [BAR-widgets](https://github.com/beyond-all-reason/BAR-widgets)
 wants it: widget, README, `manifest.json`, `cover.png`. For a release, raise `version` in `GetInfo` and the manifest, and
-`last_updated` (by one second for small fixes). `tests/sandbox/cover.py` draws the cover.
+`last_updated` (by one second for small fixes). The cover is a screenshot by the user. The author is "Nixha"; the GitHub
+account is "Nixhah" only because the other name was taken.
 
 Read [RESEARCH.md](RESEARCH.md) first. It covers how the current command works, what upstream already
 fixed, what was measured, and which improvements are worth making.

@@ -4,7 +4,7 @@ Source, tests and measurements of **Area Mex Pathing**, a widget for
 [Beyond All Reason](https://www.beyondallreason.info/): draw a line, and your constructors build every metal extractor
 along it on a fast route.
 
-![A drawn line and the route that is queued](cmd_area_mex_pathing/cover.png)
+![A line being drawn, with the metal spots it takes](cmd_area_mex_pathing/cover.png)
 
 - [What it does and how to use it](cmd_area_mex_pathing/README.md)
 - [How it works, and what was measured](RESEARCH.md)
